@@ -54,7 +54,6 @@ class MainActivity : AppCompatActivity() {
     private var selectedImageUri: Uri? = null
     private lateinit var adapter: ContactAdapter
 
-    // طابور الإرسال الجماعي / حسب الاختيار
     private val batchQueue = mutableListOf<ContactItem>()
     private var batchIndex = 0
     private var isBatchRunning = false
@@ -70,7 +69,8 @@ class MainActivity : AppCompatActivity() {
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-            } catch (_: Exception) {}
+            } catch (_: Exception) {
+            }
             selectedImageUri = uri
             ivPreview.setImageURI(uri)
             ivPreview.visibility = View.VISIBLE
@@ -277,6 +277,7 @@ class MainActivity : AppCompatActivity() {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 applyFilter()
             }
+
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
@@ -414,7 +415,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        }
 
         grouped.forEach { (name, phones) ->
             deviceContactsCache.add(DeviceContactEntry(name = name, phones = phones.toList()))
@@ -484,12 +486,12 @@ class MainActivity : AppCompatActivity() {
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 val txt = s?.toString()?.trim().orEmpty()
-                val idx = spinnerChoices.indexOfFirst {
-                    positionIsSelectable(spinnerChoices.indexOf(it), spinnerChoices.size) &&
-                        it.equals(txt, ignoreCase = true)
+                val idx = spinnerChoices.indexOfFirst { item ->
+                    val itemIdx = spinnerChoices.indexOf(item)
+                    itemIdx > 0 && itemIdx < spinnerChoices.lastIndex && item.equals(txt, ignoreCase = true)
                 }
                 updatingFromSpinner = true
-                if (idx > 0 && idx < spinnerChoices.lastIndex) {
+                if (idx > 0) {
                     spCatPicker.setSelection(idx)
                 } else {
                     spCatPicker.setSelection(0)
@@ -500,10 +502,6 @@ class MainActivity : AppCompatActivity() {
 
         parentLayout.addView(spCatPicker)
         parentLayout.addView(etCat)
-    }
-
-    private fun positionIsSelectable(index: Int, size: Int): Boolean {
-        return index > 0 && index < size - 1
     }
 
     private fun showAddContactDialog() {
@@ -532,4 +530,260 @@ class MainActivity : AppCompatActivity() {
                 ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, suggestions)
             )
             etName.setOnItemClickListener { _, _, position, _ ->
-     
+                val clickedText = etName.adapter.getItem(position)?.toString().orEmpty()
+                val matched = deviceContactsCache.firstOrNull { entry ->
+                    val label = if (entry.phones.size > 1) {
+                        "${entry.name} (${entry.phones.size} أرقام)"
+                    } else {
+                        entry.name
+                    }
+                    label == clickedText || entry.name == clickedText
+                }
+                if (matched != null) {
+                    etName.setText(matched.name)
+                    etName.setSelection(matched.name.length)
+                    if (matched.phones.size == 1) {
+                        etPhone.setText(matched.phones.first())
+                    } else if (matched.phones.size > 1) {
+                        showPhoneChooserDialog(matched.name, matched.phones) { chosenPhone ->
+                            etPhone.setText(chosenPhone)
+                        }
+                    }
+                }
+            }
+        }
+
+        layout.addView(etName)
+        layout.addView(etPhone)
+        attachCategoryPicker(layout, etCat, "عام")
+
+        AlertDialog.Builder(this)
+            .setTitle("إضافة جهة اتصال")
+            .setView(layout)
+            .setPositiveButton("حفظ") { _, _ ->
+                val name = etName.text.toString().trim()
+                val phone = WhatsAppShareHelper.formatPhone(
+                    etPhone.text.toString(),
+                    etCountryCode.text.toString().ifBlank { "967" }
+                )
+                val cat = etCat.text.toString().trim().ifEmpty { "عام" }
+                if (name.isNotEmpty() && phone.isNotEmpty()) {
+                    allContacts.add(
+                        ContactItem(
+                            id = System.currentTimeMillis().toString(),
+                            name = name,
+                            phone = phone,
+                            category = cat
+                        )
+                    )
+                    LocalStorageHelper.saveContacts(this, allContacts)
+                    refreshCategories()
+                    applyFilter()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showEditContactDialog(contact: ContactItem) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+
+        val etName = EditText(this).apply {
+            hint = "الاسم"
+            setText(contact.name)
+        }
+        val etPhone = EditText(this).apply {
+            hint = "رقم الهاتف"
+            setText(contact.phone)
+        }
+        val etCat = EditText(this).apply {
+            hint = "التصنيف (اختر أو اكتب تصنيفاً جديداً)"
+            setText(contact.category)
+        }
+
+        layout.addView(etName)
+        layout.addView(etPhone)
+        attachCategoryPicker(layout, etCat, contact.category)
+
+        AlertDialog.Builder(this)
+            .setTitle("تعديل جهة الاتصال والتصنيف")
+            .setView(layout)
+            .setPositiveButton("تحديث") { _, _ ->
+                val newName = etName.text.toString().trim()
+                val newPhone = WhatsAppShareHelper.formatPhone(
+                    etPhone.text.toString(),
+                    etCountryCode.text.toString().ifBlank { "967" }
+                )
+                val newCat = etCat.text.toString().trim().ifEmpty { "عام" }
+                if (newName.isNotEmpty() && newPhone.isNotEmpty()) {
+                    val index = allContacts.indexOfFirst { it.id == contact.id }
+                    val updatedItem = ContactItem(
+                        id = contact.id,
+                        name = newName,
+                        phone = newPhone,
+                        category = newCat,
+                        isSelected = contact.isSelected,
+                        isSent = contact.isSent
+                    )
+                    if (index >= 0) {
+                        allContacts[index] = updatedItem
+                    }
+                    LocalStorageHelper.saveContacts(this, allContacts)
+                    refreshCategories()
+                    applyFilter()
+                    Toast.makeText(this, "تم تحديث البيانات والتصنيف", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showPhoneChooserDialog(
+        contactName: String,
+        phones: List<String>,
+        onPhoneSelected: (String) -> Unit
+    ) {
+        val items = phones.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("اختر رقماً لـ: $contactName")
+            .setItems(items) { _, which ->
+                onPhoneSelected(items[which])
+            }
+            .show()
+    }
+
+    private fun refreshCategories() {
+        val previousSelection = spCategory.selectedItem?.toString() ?: "الكل"
+        val cats = mutableListOf("الكل")
+        cats.addAll(
+            allContacts.map { it.category.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .sorted()
+        )
+        val catAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, cats)
+        spCategory.adapter = catAdapter
+
+        val restoredIndex = cats.indexOf(previousSelection)
+        if (restoredIndex >= 0) {
+            spCategory.setSelection(restoredIndex)
+        }
+    }
+
+    private fun applyFilter() {
+        val q = etSearch.text.toString().trim().lowercase()
+        val selectedCat = spCategory.selectedItem?.toString() ?: "الكل"
+
+        filteredContacts.clear()
+        filteredContacts.addAll(
+            allContacts.filter { c ->
+                val matchCat = selectedCat == "الكل" || c.category == selectedCat
+                val matchQuery = q.isEmpty() ||
+                    c.name.lowercase().contains(q) ||
+                    c.phone.contains(q) ||
+                    c.category.lowercase().contains(q)
+                matchCat && matchQuery
+            }
+        )
+        adapter.notifyDataSetChanged()
+        updateStats()
+    }
+
+    private fun updateStats() {
+        val selectedCount = filteredContacts.count { it.isSelected }
+        val sentCount = filteredContacts.count { it.isSent }
+        tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount"
+    }
+
+    private fun showBackupMenu() {
+        val options = arrayOf(
+            "تصدير نسخة احتياطية JSON",
+            "استيراد ملف JSON",
+            "تصفير علامات (تم الإرسال)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("إدارة البيانات المحلية")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        val file = LocalStorageHelper.exportToJsonFile(this, allContacts)
+                        Toast.makeText(this, "تم الحفظ في: ${file.absolutePath}", Toast.LENGTH_LONG).show()
+                    }
+                    1 -> importJsonLauncher.launch(arrayOf("application/json", "*/*"))
+                    2 -> {
+                        allContacts.forEach { it.isSent = false }
+                        LocalStorageHelper.saveContacts(this, allContacts)
+                        adapter.notifyDataSetChanged()
+                        updateStats()
+                    }
+                }
+            }
+            .show()
+    }
+
+    inner class ContactAdapter(
+        private val items: List<ContactItem>,
+        private val onSendClick: (ContactItem) -> Unit,
+        private val onEditClick: (ContactItem) -> Unit
+    ) : RecyclerView.Adapter<ContactAdapter.VH>() {
+
+        inner class VH(view: View) : RecyclerView.ViewHolder(view) {
+            val cbSelect: CheckBox = view.findViewById(R.id.cbItemSelect)
+            val ivThumb: ImageView = view.findViewById(R.id.ivItemThumb)
+            val tvName: TextView = view.findViewById(R.id.tvItemName)
+            val tvSub: TextView = view.findViewById(R.id.tvItemSub)
+            val btnSend: Button = view.findViewById(R.id.btnItemSend)
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val v = LayoutInflater.from(parent.context)
+                .inflate(R.layout.item_contact, parent, false)
+            return VH(v)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val item = items[position]
+            holder.cbSelect.setOnCheckedChangeListener(null)
+            holder.cbSelect.isChecked = item.isSelected
+            holder.cbSelect.setOnCheckedChangeListener { _, isChecked ->
+                item.isSelected = isChecked
+                updateStats()
+            }
+
+            if (selectedImageUri != null) {
+                holder.ivThumb.visibility = View.VISIBLE
+                holder.ivThumb.setImageURI(selectedImageUri)
+            } else {
+                holder.ivThumb.visibility = View.GONE
+            }
+
+            holder.tvName.text = if (item.isSent) "✓ ${item.name}" else item.name
+            holder.tvSub.text = "${item.phone} • ${item.category}"
+
+            val textColor = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
+            val btnBg = if (isDarkMode) Color.parseColor("#2A2A2A") else Color.parseColor("#E0E0E0")
+            holder.tvName.setTextColor(textColor)
+            holder.tvSub.setTextColor(textColor)
+            holder.cbSelect.setTextColor(textColor)
+            holder.btnSend.setBackgroundColor(btnBg)
+            holder.btnSend.setTextColor(textColor)
+
+            holder.btnSend.setOnClickListener {
+                onSendClick(item)
+            }
+
+            val editListener = View.OnLongClickListener {
+                onEditClick(item)
+                true
+            }
+            holder.itemView.setOnLongClickListener(editListener)
+            holder.tvName.setOnLongClickListener(editListener)
+            holder.tvSub.setOnLongClickListener(editListener)
+        }
+    }
+}
