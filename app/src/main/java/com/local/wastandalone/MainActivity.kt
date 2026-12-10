@@ -118,6 +118,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rvContacts: RecyclerView
     private lateinit var tvStats: TextView
 
+    private var spDayFilter: Spinner? = null
     private var btnDarkMode: Button? = null
     private var btnSchedule: Button? = null
     private var isDarkMode: Boolean = false
@@ -141,6 +142,11 @@ class MainActivity : AppCompatActivity() {
     private val daysList = listOf(
         "الكل", "السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"
     )
+    private val dayFilterOptions = listOf(
+        "عرض: كل الأيام",
+        "عرض: اليوم الحالي",
+        "السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"
+    )
     private val repeatList = listOf("مرة واحدة", "يومي", "أسبوعي")
 
     private val pickImageLauncher = registerForActivityResult(
@@ -158,7 +164,7 @@ class MainActivity : AppCompatActivity() {
             ivPreview.setImageURI(uri)
             ivPreview.visibility = View.VISIBLE
             btnClearImage.visibility = View.VISIBLE
-            tvImageName.text = "صورة مرفقة (سيتم إرسال الصورة فقط بدون نص)"
+            tvImageName.text = "صورة مرفقة (إرسال الصورة فقط بدون أي بيان أو نص)"
             adapter.notifyDataSetChanged()
         }
     }
@@ -380,7 +386,7 @@ class MainActivity : AppCompatActivity() {
 
         val dueItems = messageSchedules.filter { sched ->
             if (!sched.isActive) return@filter false
-            val dayMatches = sched.day == "الكل" || sched.day == todayAr
+            val dayMatches = sched.day == "الكل" || sched.day == todayAr || sched.repeat == "يومي"
             val schedMinutes = sched.hourOfDay * 60 + sched.minute
             dayMatches && schedMinutes <= nowMinutes
         }
@@ -435,6 +441,18 @@ class MainActivity : AppCompatActivity() {
         btnBackup = findViewById(R.id.btnBackup)
         rvContacts = findViewById(R.id.rvContacts)
         tvStats = findViewById(R.id.tvStats)
+
+        (spCategory.parent as? ViewGroup)?.let { catParent ->
+            val daySpinner = Spinner(this).apply {
+                adapter = ArrayAdapter(
+                    this@MainActivity,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    dayFilterOptions
+                )
+            }
+            catParent.addView(daySpinner)
+            spDayFilter = daySpinner
+        }
 
         (btnBackup.parent as? ViewGroup)?.let { parent ->
             val schedBtn = Button(this).apply {
@@ -568,6 +586,14 @@ class MainActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
+        spDayFilter?.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                applyFilter()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
         btnPickImage.setOnClickListener {
             pickImageLauncher.launch(arrayOf("image/*"))
         }
@@ -656,7 +682,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val etName = EditText(this).apply {
-            hint = "اسم الجهة (أو اتركه/اختر من القائمة)"
+            hint = "اسم الجهة"
             if (allContacts.isNotEmpty()) setText(allContacts.first().name)
         }
         val etPhone = EditText(this).apply {
@@ -828,7 +854,27 @@ class MainActivity : AppCompatActivity() {
         adapter.notifyDataSetChanged()
         updateStats()
 
-        val textToSend = if (selectedImageUri != null) "" else etMessage.text.toString()
+        // عند وجود صورة مرفقة: إرسال الصورة فقط بدون أي نصوص أو بيانات إضافية
+        val hasImage = selectedImageUri != null
+        val textToSend = if (hasImage) "" else etMessage.text.toString()
+
+        if (hasImage) {
+            try {
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/*"
+                    putExtra(Intent.EXTRA_STREAM, selectedImageUri)
+                    val cleanDigits = contact.phone.filter { it.isDigit() }
+                    if (cleanDigits.isNotEmpty()) {
+                        putExtra("jid", "$cleanDigits@s.whatsapp.net")
+                    }
+                    setPackage(if (cbBusiness.isChecked) "com.whatsapp.w4b" else "com.whatsapp")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(shareIntent)
+                return
+            } catch (_: Exception) {
+            }
+        }
 
         WhatsAppShareHelper.sendToContact(
             context = this,
@@ -1193,6 +1239,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun matchesSelectedDayFilter(contact: ContactItem): Boolean {
+        val selectedDayOption = spDayFilter?.selectedItem?.toString() ?: "عرض: كل الأيام"
+        if (selectedDayOption == "عرض: كل الأيام") return true
+
+        val meta = getMetaFor(contact.id)
+        val targetDay = if (selectedDayOption == "عرض: اليوم الحالي") {
+            currentDayArabic()
+        } else {
+            selectedDayOption
+        }
+
+        return meta.repeat == "يومي" || meta.day == "الكل" || meta.day == targetDay
+    }
+
     private fun applyFilter() {
         val q = etSearch.text.toString().trim().lowercase()
         val selectedCat = spCategory.selectedItem?.toString() ?: "الكل"
@@ -1201,11 +1261,12 @@ class MainActivity : AppCompatActivity() {
         filteredContacts.addAll(
             allContacts.filter { c ->
                 val matchCat = selectedCat == "الكل" || c.category == selectedCat
+                val matchDay = matchesSelectedDayFilter(c)
                 val matchQuery = q.isEmpty() ||
                     c.name.lowercase().contains(q) ||
                     c.phone.contains(q) ||
                     c.category.lowercase().contains(q)
-                matchCat && matchQuery
+                matchCat && matchDay && matchQuery
             }
         )
         adapter.notifyDataSetChanged()
@@ -1291,8 +1352,10 @@ class MainActivity : AppCompatActivity() {
                 holder.ivThumb.visibility = View.GONE
             }
 
+            // الاسم فقط بدون رقم الهاتف
             holder.tvName.text = if (item.isSent) "✓ ${item.name}" else item.name
 
+            // اليوم والتكرار والوقت فقط بدون رقم الهاتف
             val timePart = if (meta.scheduledTime.isNotBlank()) " • ${meta.scheduledTime}" else ""
             holder.tvSub.text = "${meta.day} • ${meta.repeat}$timePart"
 
