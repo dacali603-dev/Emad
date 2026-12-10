@@ -1,12 +1,21 @@
 package com.local.wastandalone
 
 import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.TimePickerDialog
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.ContactsContract
 import android.text.Editable
 import android.text.TextWatcher
@@ -17,15 +26,79 @@ import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+class ScheduleAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val title = intent.getStringExtra("extra_title") ?: "موعد إرسال رسالة واتساب"
+        val body = intent.getStringExtra("extra_body") ?: "حان وقت الرسالة المجدولة"
+        val channelId = "wa_schedule_channel"
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                channelId,
+                "جدولة رسائل واتساب",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+            nm.createNotificationChannel(ch)
+        }
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            (System.currentTimeMillis() % Int.MAX_VALUE).toInt(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notif = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+
+        nm.notify((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), notif)
+    }
+}
 
 class MainActivity : AppCompatActivity() {
 
     private data class DeviceContactEntry(
         val name: String,
         val phones: List<String>
+    )
+
+    private data class ScheduleMeta(
+        var day: String = "الكل",
+        var repeat: String = "مرة واحدة",
+        var scheduledTime: String = ""
+    )
+
+    private data class ScheduledMessageItem(
+        val id: String,
+        var contactName: String,
+        var phone: String,
+        var messageText: String,
+        var day: String,
+        var timeFormatted: String,
+        var hourOfDay: Int,
+        var minute: Int,
+        var repeat: String,
+        var isActive: Boolean = true
     )
 
     private lateinit var rootLayout: ViewGroup
@@ -46,19 +119,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStats: TextView
 
     private var btnDarkMode: Button? = null
+    private var btnSchedule: Button? = null
     private var isDarkMode: Boolean = false
 
     private val allContacts = mutableListOf<ContactItem>()
     private val filteredContacts = mutableListOf<ContactItem>()
     private val deviceContactsCache = mutableListOf<DeviceContactEntry>()
+    private val messageSchedules = mutableListOf<ScheduledMessageItem>()
     private var selectedImageUri: Uri? = null
     private lateinit var adapter: ContactAdapter
+
+    private val scheduleMetaMap = mutableMapOf<String, ScheduleMeta>()
 
     private val batchQueue = mutableListOf<ContactItem>()
     private var batchIndex = 0
     private var isBatchRunning = false
+    private val batchHandler = Handler(Looper.getMainLooper())
 
     private var pendingContactDialogCallback: (() -> Unit)? = null
+
+    private val daysList = listOf(
+        "الكل", "السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"
+    )
+    private val repeatList = listOf("مرة واحدة", "يومي", "أسبوعي")
 
     private val pickImageLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -75,7 +158,7 @@ class MainActivity : AppCompatActivity() {
             ivPreview.setImageURI(uri)
             ivPreview.visibility = View.VISIBLE
             btnClearImage.visibility = View.VISIBLE
-            tvImageName.text = "تم إرفاق صورة جاهزة للإرسال"
+            tvImageName.text = "صورة مرفقة (سيتم إرسال الصورة فقط بدون نص)"
             adapter.notifyDataSetChanged()
         }
     }
@@ -121,26 +204,216 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         isDarkMode = loadDarkModePref()
+        loadScheduleMeta()
+        loadMessageSchedules()
         bindViews()
         setupData()
         setupListeners()
         applyThemeMode()
+        checkDueSchedulesOnOpen()
     }
 
     override fun onResume() {
         super.onResume()
+        updateStats()
         if (isBatchRunning && batchIndex < batchQueue.size) {
-            val remaining = batchQueue.size - batchIndex
-            AlertDialog.Builder(this)
-                .setTitle("إرسال جماعي مستمر")
-                .setMessage("متبقي $remaining جهة اتصال. هل تريد إرسال التالي الآن؟")
-                .setPositiveButton("إرسال التالي") { _, _ ->
+            batchHandler.removeCallbacksAndMessages(null)
+            batchHandler.postDelayed({
+                if (isBatchRunning && batchIndex < batchQueue.size) {
                     sendNextInBatch()
-                }
-                .setNegativeButton("إيقاف") { _, _ ->
+                } else {
                     stopBatchSending()
                 }
-                .setCancelable(false)
+            }, 1200L)
+        } else if (isBatchRunning && batchIndex >= batchQueue.size) {
+            stopBatchSending()
+            Toast.makeText(this, "اكتمل الإرسال لجميع المحددين", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onDestroy() {
+        batchHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    private fun currentTimeString(): String {
+        val sdf = SimpleDateFormat("hh:mm a", Locale("ar"))
+        return sdf.format(Date())
+    }
+
+    private fun formatHourMinute(hour: Int, minute: Int): String {
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+        }
+        val sdf = SimpleDateFormat("hh:mm a", Locale("ar"))
+        return sdf.format(cal.time)
+    }
+
+    private fun currentDayArabic(): String {
+        val sdf = SimpleDateFormat("EEEE", Locale("ar"))
+        return sdf.format(Date())
+    }
+
+    private fun loadScheduleMeta() {
+        val prefs = getSharedPreferences("wa_schedule_meta", Context.MODE_PRIVATE)
+        prefs.all.forEach { (key, value) ->
+            val str = value?.toString().orEmpty()
+            val parts = str.split("|")
+            if (parts.size >= 3) {
+                scheduleMetaMap[key] = ScheduleMeta(
+                    day = parts[0].ifBlank { "الكل" },
+                    repeat = parts[1].ifBlank { "مرة واحدة" },
+                    scheduledTime = parts[2]
+                )
+            }
+        }
+    }
+
+    private fun saveScheduleMeta(contactId: String, meta: ScheduleMeta) {
+        scheduleMetaMap[contactId] = meta
+        val prefs = getSharedPreferences("wa_schedule_meta", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(contactId, "${meta.day}|${meta.repeat}|${meta.scheduledTime}")
+            .apply()
+    }
+
+    private fun getMetaFor(contactId: String): ScheduleMeta {
+        return scheduleMetaMap.getOrPut(contactId) {
+            ScheduleMeta(day = currentDayArabic(), repeat = "مرة واحدة", scheduledTime = "")
+        }
+    }
+
+    private fun loadMessageSchedules() {
+        messageSchedules.clear()
+        val prefs = getSharedPreferences("wa_msg_schedules", Context.MODE_PRIVATE)
+        val raw = prefs.getString("items_json", "[]") ?: "[]"
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                messageSchedules.add(
+                    ScheduledMessageItem(
+                        id = obj.optString("id"),
+                        contactName = obj.optString("contactName"),
+                        phone = obj.optString("phone"),
+                        messageText = obj.optString("messageText"),
+                        day = obj.optString("day", "الكل"),
+                        timeFormatted = obj.optString("timeFormatted", ""),
+                        hourOfDay = obj.optInt("hourOfDay", 9),
+                        minute = obj.optInt("minute", 0),
+                        repeat = obj.optString("repeat", "مرة واحدة"),
+                        isActive = obj.optBoolean("isActive", true)
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun saveMessageSchedules() {
+        val arr = JSONArray()
+        messageSchedules.forEach { item ->
+            val obj = JSONObject().apply {
+                put("id", item.id)
+                put("contactName", item.contactName)
+                put("phone", item.phone)
+                put("messageText", item.messageText)
+                put("day", item.day)
+                put("timeFormatted", item.timeFormatted)
+                put("hourOfDay", item.hourOfDay)
+                put("minute", item.minute)
+                put("repeat", item.repeat)
+                put("isActive", item.isActive)
+            }
+            arr.put(obj)
+        }
+        val prefs = getSharedPreferences("wa_msg_schedules", Context.MODE_PRIVATE)
+        prefs.edit().putString("items_json", arr.toString()).apply()
+    }
+
+    private fun scheduleSystemAlarm(item: ScheduledMessageItem) {
+        if (!item.isActive) return
+        val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, item.hourOfDay)
+            set(Calendar.MINUTE, item.minute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= System.currentTimeMillis()) {
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+        }
+
+        val intent = Intent(this, ScheduleAlarmReceiver::class.java).apply {
+            putExtra("extra_title", "رسالة مجدولة: ${item.contactName}")
+            putExtra("extra_body", "${item.timeFormatted} • ${item.repeat}")
+        }
+
+        val reqCode = (item.id.hashCode() and 0x7fffffff)
+        val pendingIntent = PendingIntent.getBroadcast(
+            this,
+            reqCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                alarmManager.setAndAllowWhileIdle(
+                    AlarmManager.RTC_WAKEUP,
+                    cal.timeInMillis,
+                    pendingIntent
+                )
+            } else {
+                alarmManager.set(AlarmManager.RTC_WAKEUP, cal.timeInMillis, pendingIntent)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun checkDueSchedulesOnOpen() {
+        val nowCal = Calendar.getInstance()
+        val nowMinutes = nowCal.get(Calendar.HOUR_OF_DAY) * 60 + nowCal.get(Calendar.MINUTE)
+        val todayAr = currentDayArabic()
+
+        val dueItems = messageSchedules.filter { sched ->
+            if (!sched.isActive) return@filter false
+            val dayMatches = sched.day == "الكل" || sched.day == todayAr
+            val schedMinutes = sched.hourOfDay * 60 + sched.minute
+            dayMatches && schedMinutes <= nowMinutes
+        }
+
+        if (dueItems.isNotEmpty()) {
+            val firstDue = dueItems.first()
+            AlertDialog.Builder(this)
+                .setTitle("رسالة مجدولة مستحقة")
+                .setMessage("الجهة: ${firstDue.contactName}\nالوقت: ${firstDue.timeFormatted} • ${firstDue.repeat}\nهل تريد إرسالها الآن؟")
+                .setPositiveButton("إرسال الآن") { _, _ ->
+                    val targetContact = ContactItem(
+                        id = firstDue.id,
+                        name = firstDue.contactName,
+                        phone = firstDue.phone,
+                        category = "مجدول"
+                    )
+                    if (firstDue.repeat == "مرة واحدة") {
+                        firstDue.isActive = false
+                    }
+                    saveMessageSchedules()
+                    if (firstDue.isActive) {
+                        scheduleSystemAlarm(firstDue)
+                    }
+                    val oldMsg = etMessage.text.toString()
+                    if (firstDue.messageText.isNotBlank() && selectedImageUri == null) {
+                        etMessage.setText(firstDue.messageText)
+                    }
+                    sendSingleContact(targetContact)
+                    if (selectedImageUri == null) {
+                        etMessage.setText(oldMsg)
+                    }
+                }
+                .setNegativeButton("لاحقاً", null)
                 .show()
         }
     }
@@ -164,6 +437,12 @@ class MainActivity : AppCompatActivity() {
         tvStats = findViewById(R.id.tvStats)
 
         (btnBackup.parent as? ViewGroup)?.let { parent ->
+            val schedBtn = Button(this).apply {
+                text = "الجدول (${messageSchedules.count { it.isActive }})"
+                setOnClickListener {
+                    showSchedulesManagerDialog()
+                }
+            }
             val darkBtn = Button(this).apply {
                 text = if (isDarkMode) "الوضع النهاري" else "الوضع الليلي"
                 setOnClickListener {
@@ -172,9 +451,15 @@ class MainActivity : AppCompatActivity() {
                     applyThemeMode()
                 }
             }
+            parent.addView(schedBtn)
             parent.addView(darkBtn)
+            btnSchedule = schedBtn
             btnDarkMode = darkBtn
         }
+    }
+
+    private fun refreshScheduleButtonText() {
+        btnSchedule?.text = "الجدول (${messageSchedules.count { it.isActive }})"
     }
 
     private fun loadDarkModePref(): Boolean {
@@ -189,6 +474,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyThemeMode() {
         btnDarkMode?.text = if (isDarkMode) "الوضع النهاري" else "الوضع الليلي"
+        refreshScheduleButtonText()
         val bgMain = if (isDarkMode) Color.parseColor("#121212") else Color.parseColor("#FFFFFF")
         val surfaceBg = if (isDarkMode) Color.parseColor("#1E1E1E") else Color.parseColor("#F5F5F5")
         val textPrimary = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
@@ -254,6 +540,7 @@ class MainActivity : AppCompatActivity() {
 
         refreshCategories()
         applyFilter()
+        refreshScheduleButtonText()
     }
 
     private fun setupListeners() {
@@ -296,12 +583,32 @@ class MainActivity : AppCompatActivity() {
 
         btnSelectAll.setOnClickListener {
             val allSelected = filteredContacts.isNotEmpty() && filteredContacts.all { it.isSelected }
-            filteredContacts.forEach { it.isSelected = !allSelected }
+            val nowTime = currentTimeString()
+            val today = currentDayArabic()
+            filteredContacts.forEach { item ->
+                item.isSelected = !allSelected
+                if (item.isSelected) {
+                    val meta = getMetaFor(item.id)
+                    if (meta.scheduledTime.isBlank()) {
+                        meta.scheduledTime = nowTime
+                    }
+                    if (meta.day == "الكل") {
+                        meta.day = today
+                    }
+                    saveScheduleMeta(item.id, meta)
+                }
+            }
             adapter.notifyDataSetChanged()
             updateStats()
         }
 
         btnSendNext.setOnClickListener {
+            if (isBatchRunning) {
+                stopBatchSending()
+                Toast.makeText(this, "تم إيقاف الإرسال المتتابع", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
             val selectedTargets = filteredContacts.filter { it.isSelected }
             val targets = if (selectedTargets.isNotEmpty()) selectedTargets else filteredContacts.toList()
 
@@ -310,24 +617,11 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            val modeLabel = if (selectedTargets.isNotEmpty()) {
-                "حسب الاختيار (${targets.size} جهة)"
-            } else {
-                "إرسال جماعي للقائمة المعروضة (${targets.size} جهة)"
-            }
-
-            AlertDialog.Builder(this)
-                .setTitle("تأكيد الإرسال")
-                .setMessage("سيتم البدء بـ $modeLabel. سيتم فتح واتساب لكل جهة بالترتيب.")
-                .setPositiveButton("بدء الإرسال") { _, _ ->
-                    batchQueue.clear()
-                    batchQueue.addAll(targets)
-                    batchIndex = 0
-                    isBatchRunning = true
-                    sendNextInBatch()
-                }
-                .setNegativeButton("إلغاء", null)
-                .show()
+            batchQueue.clear()
+            batchQueue.addAll(targets)
+            batchIndex = 0
+            isBatchRunning = true
+            sendNextInBatch()
         }
 
         btnAddContact.setOnClickListener {
@@ -337,6 +631,170 @@ class MainActivity : AppCompatActivity() {
         btnBackup.setOnClickListener {
             showBackupMenu()
         }
+    }
+
+    private fun showSchedulesManagerDialog() {
+        val actions = arrayOf(
+            "+ إضافة رسالة مجدولة جديدة (وقت + يوم + تكرار)",
+            "عرض / إدارة الرسائل المجدولة (${messageSchedules.size})"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("جدولة الرسائل")
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> showAddScheduleDialog()
+                    1 -> showScheduledListDialog()
+                }
+            }
+            .show()
+    }
+
+    private fun showAddScheduleDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+
+        val etName = EditText(this).apply {
+            hint = "اسم الجهة (أو اتركه/اختر من القائمة)"
+            if (allContacts.isNotEmpty()) setText(allContacts.first().name)
+        }
+        val etPhone = EditText(this).apply {
+            hint = "رقم الهاتف"
+            if (allContacts.isNotEmpty()) setText(allContacts.first().phone)
+        }
+        val etMsg = EditText(this).apply {
+            hint = "نص الرسالة المجدولة (يُتجاهل إذا أرفقت صورة)"
+            setText(etMessage.text.toString())
+        }
+
+        val spDay = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
+            val idx = daysList.indexOf(currentDayArabic())
+            if (idx >= 0) setSelection(idx)
+        }
+
+        val spRepeat = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, repeatList)
+        }
+
+        val nowCal = Calendar.getInstance()
+        var pickedHour = nowCal.get(Calendar.HOUR_OF_DAY)
+        var pickedMinute = (nowCal.get(Calendar.MINUTE) + 5) % 60
+
+        val btnPickTime = Button(this).apply {
+            text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
+            setOnClickListener {
+                TimePickerDialog(
+                    this@MainActivity,
+                    { _, h, m ->
+                        pickedHour = h
+                        pickedMinute = m
+                        text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
+                    },
+                    pickedHour,
+                    pickedMinute,
+                    false
+                ).show()
+            }
+        }
+
+        layout.addView(etName)
+        layout.addView(etPhone)
+        layout.addView(etMsg)
+        layout.addView(TextView(this).apply { text = "اليوم:" })
+        layout.addView(spDay)
+        layout.addView(TextView(this).apply { text = "التكرار:" })
+        layout.addView(spRepeat)
+        layout.addView(btnPickTime)
+
+        AlertDialog.Builder(this)
+            .setTitle("إضافة رسالة مجدولة")
+            .setView(layout)
+            .setPositiveButton("حفظ الجدول") { _, _ ->
+                val name = etName.text.toString().trim().ifEmpty { "جهة مجدولة" }
+                val phone = WhatsAppShareHelper.formatPhone(
+                    etPhone.text.toString(),
+                    etCountryCode.text.toString().ifBlank { "967" }
+                )
+                if (phone.isEmpty()) {
+                    Toast.makeText(this, "أدخل رقم الهاتف أولاً", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val item = ScheduledMessageItem(
+                    id = System.currentTimeMillis().toString(),
+                    contactName = name,
+                    phone = phone,
+                    messageText = etMsg.text.toString(),
+                    day = spDay.selectedItem?.toString() ?: "الكل",
+                    timeFormatted = formatHourMinute(pickedHour, pickedMinute),
+                    hourOfDay = pickedHour,
+                    minute = pickedMinute,
+                    repeat = spRepeat.selectedItem?.toString() ?: "مرة واحدة",
+                    isActive = true
+                )
+                messageSchedules.add(item)
+                saveMessageSchedules()
+                scheduleSystemAlarm(item)
+                refreshScheduleButtonText()
+                Toast.makeText(this, "تمت جدولة الرسالة (${item.day} • ${item.timeFormatted})", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showScheduledListDialog() {
+        if (messageSchedules.isEmpty()) {
+            Toast.makeText(this, "لا توجد رسائل مجدولة حالياً", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = messageSchedules.map { s ->
+            val state = if (s.isActive) "نشط" else "متوقف"
+            "${s.contactName} | ${s.day} • ${s.timeFormatted} • ${s.repeat} ($state)"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("الرسائل المجدولة (اضغط لإدارة العنصر)")
+            .setItems(labels) { _, which ->
+                val target = messageSchedules[which]
+                val opts = arrayOf(
+                    if (target.isActive) "إيقاف التفعيل" else "تفعيل الجدول",
+                    "إرسال الآن",
+                    "حذف من الجدول"
+                )
+                AlertDialog.Builder(this)
+                    .setTitle(target.contactName)
+                    .setItems(opts) { _, optIdx ->
+                        when (optIdx) {
+                            0 -> {
+                                target.isActive = !target.isActive
+                                saveMessageSchedules()
+                                if (target.isActive) scheduleSystemAlarm(target)
+                                refreshScheduleButtonText()
+                            }
+                            1 -> {
+                                val c = ContactItem(
+                                    id = target.id,
+                                    name = target.contactName,
+                                    phone = target.phone,
+                                    category = "مجدول"
+                                )
+                                if (target.repeat == "مرة واحدة") target.isActive = false
+                                saveMessageSchedules()
+                                refreshScheduleButtonText()
+                                sendSingleContact(c)
+                            }
+                            2 -> {
+                                messageSchedules.removeAt(which)
+                                saveMessageSchedules()
+                                refreshScheduleButtonText()
+                            }
+                        }
+                    }
+                    .show()
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
     }
 
     private fun sendNextInBatch() {
@@ -354,19 +812,29 @@ class MainActivity : AppCompatActivity() {
         isBatchRunning = false
         batchQueue.clear()
         batchIndex = 0
+        batchHandler.removeCallbacksAndMessages(null)
     }
 
     private fun sendSingleContact(contact: ContactItem) {
+        val meta = getMetaFor(contact.id)
+        meta.scheduledTime = currentTimeString()
+        if (meta.day == "الكل") {
+            meta.day = currentDayArabic()
+        }
+        saveScheduleMeta(contact.id, meta)
+
         contact.isSent = true
         LocalStorageHelper.saveContacts(this, allContacts)
         adapter.notifyDataSetChanged()
         updateStats()
 
+        val textToSend = if (selectedImageUri != null) "" else etMessage.text.toString()
+
         WhatsAppShareHelper.sendToContact(
             context = this,
             contact = contact,
             countryCode = etCountryCode.text.toString().ifBlank { "967" },
-            messageTemplate = etMessage.text.toString(),
+            messageTemplate = textToSend,
             imageUri = selectedImageUri,
             useBusinessApp = cbBusiness.isChecked
         )
@@ -504,6 +972,38 @@ class MainActivity : AppCompatActivity() {
         parentLayout.addView(etCat)
     }
 
+    private fun attachDayAndRepeatPickers(
+        parentLayout: LinearLayout,
+        initialDay: String,
+        initialRepeat: String,
+        initialTime: String
+    ): Pair<Spinner, Spinner> {
+        val tvDayLabel = TextView(this).apply { text = "اليوم:" }
+        val spDay = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
+            val idx = daysList.indexOf(initialDay)
+            if (idx >= 0) setSelection(idx)
+        }
+
+        val tvRepeatLabel = TextView(this).apply { text = "التكرار:" }
+        val spRepeat = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, repeatList)
+            val idx = repeatList.indexOf(initialRepeat)
+            if (idx >= 0) setSelection(idx)
+        }
+
+        val tvTimeInfo = TextView(this).apply {
+            text = if (initialTime.isNotBlank()) "الوقت المسجل: $initialTime" else "الوقت: يتم تسجيله تلقائياً"
+        }
+
+        parentLayout.addView(tvDayLabel)
+        parentLayout.addView(spDay)
+        parentLayout.addView(tvRepeatLabel)
+        parentLayout.addView(spRepeat)
+        parentLayout.addView(tvTimeInfo)
+        return Pair(spDay, spRepeat)
+    }
+
     private fun showAddContactDialog() {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -518,7 +1018,7 @@ class MainActivity : AppCompatActivity() {
             hint = "رقم الهاتف (مثال: 77xxxxxxx)"
         }
         val etCat = EditText(this).apply {
-            hint = "أو اكتب تصنيفاً جديداً (مثال: عملاء، محصلين)"
+            hint = "أو اكتب تصنيفاً جديداً"
             setText("عام")
         }
 
@@ -556,6 +1056,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(etName)
         layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, "عام")
+        val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, currentDayArabic(), "مرة واحدة", "")
 
         AlertDialog.Builder(this)
             .setTitle("إضافة جهة اتصال")
@@ -568,12 +1069,21 @@ class MainActivity : AppCompatActivity() {
                 )
                 val cat = etCat.text.toString().trim().ifEmpty { "عام" }
                 if (name.isNotEmpty() && phone.isNotEmpty()) {
+                    val newId = System.currentTimeMillis().toString()
                     allContacts.add(
                         ContactItem(
-                            id = System.currentTimeMillis().toString(),
+                            id = newId,
                             name = name,
                             phone = phone,
                             category = cat
+                        )
+                    )
+                    saveScheduleMeta(
+                        newId,
+                        ScheduleMeta(
+                            day = spDay.selectedItem?.toString() ?: currentDayArabic(),
+                            repeat = spRepeat.selectedItem?.toString() ?: "مرة واحدة",
+                            scheduledTime = currentTimeString()
                         )
                     )
                     LocalStorageHelper.saveContacts(this, allContacts)
@@ -586,6 +1096,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showEditContactDialog(contact: ContactItem) {
+        val meta = getMetaFor(contact.id)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 24, 40, 12)
@@ -607,9 +1118,10 @@ class MainActivity : AppCompatActivity() {
         layout.addView(etName)
         layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, contact.category)
+        val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, meta.day, meta.repeat, meta.scheduledTime)
 
         AlertDialog.Builder(this)
-            .setTitle("تعديل جهة الاتصال والتصنيف")
+            .setTitle("تعديل جهة الاتصال والتصنيف والجدولة")
             .setView(layout)
             .setPositiveButton("تحديث") { _, _ ->
                 val newName = etName.text.toString().trim()
@@ -631,10 +1143,18 @@ class MainActivity : AppCompatActivity() {
                     if (index >= 0) {
                         allContacts[index] = updatedItem
                     }
+                    saveScheduleMeta(
+                        contact.id,
+                        ScheduleMeta(
+                            day = spDay.selectedItem?.toString() ?: meta.day,
+                            repeat = spRepeat.selectedItem?.toString() ?: meta.repeat,
+                            scheduledTime = meta.scheduledTime.ifBlank { currentTimeString() }
+                        )
+                    )
                     LocalStorageHelper.saveContacts(this, allContacts)
                     refreshCategories()
                     applyFilter()
-                    Toast.makeText(this, "تم تحديث البيانات والتصنيف", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "تم تحديث البيانات", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("إلغاء", null)
@@ -695,7 +1215,9 @@ class MainActivity : AppCompatActivity() {
     private fun updateStats() {
         val selectedCount = filteredContacts.count { it.isSelected }
         val sentCount = filteredContacts.count { it.isSent }
-        tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount"
+        val activeSched = messageSchedules.count { it.isActive }
+        val nowLabel = "${currentDayArabic()} • ${currentTimeString()}"
+        tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount | مجدول: $activeSched | $nowLabel"
     }
 
     private fun showBackupMenu() {
@@ -748,10 +1270,17 @@ class MainActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val item = items[position]
+            val meta = getMetaFor(item.id)
+
             holder.cbSelect.setOnCheckedChangeListener(null)
             holder.cbSelect.isChecked = item.isSelected
             holder.cbSelect.setOnCheckedChangeListener { _, isChecked ->
                 item.isSelected = isChecked
+                if (isChecked) {
+                    if (meta.scheduledTime.isBlank()) meta.scheduledTime = currentTimeString()
+                    if (meta.day == "الكل") meta.day = currentDayArabic()
+                    saveScheduleMeta(item.id, meta)
+                }
                 updateStats()
             }
 
@@ -763,7 +1292,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             holder.tvName.text = if (item.isSent) "✓ ${item.name}" else item.name
-            holder.tvSub.text = "${item.phone} • ${item.category}"
+
+            val timePart = if (meta.scheduledTime.isNotBlank()) " • ${meta.scheduledTime}" else ""
+            holder.tvSub.text = "${meta.day} • ${meta.repeat}$timePart"
 
             val textColor = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
             val btnBg = if (isDarkMode) Color.parseColor("#2A2A2A") else Color.parseColor("#E0E0E0")
