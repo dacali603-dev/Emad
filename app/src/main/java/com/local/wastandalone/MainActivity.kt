@@ -1,8 +1,13 @@
 package com.local.wastandalone
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.provider.ContactsContract
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -12,11 +17,18 @@ import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 
 class MainActivity : AppCompatActivity() {
 
+    private data class DeviceContactEntry(
+        val name: String,
+        val phones: List<String>
+    )
+
+    private lateinit var rootLayout: ViewGroup
     private lateinit var etSearch: EditText
     private lateinit var spCategory: Spinner
     private lateinit var etCountryCode: EditText
@@ -33,10 +45,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rvContacts: RecyclerView
     private lateinit var tvStats: TextView
 
+    private var btnDarkMode: Button? = null
+    private var isDarkMode: Boolean = false
+
     private val allContacts = mutableListOf<ContactItem>()
     private val filteredContacts = mutableListOf<ContactItem>()
+    private val deviceContactsCache = mutableListOf<DeviceContactEntry>()
     private var selectedImageUri: Uri? = null
     private lateinit var adapter: ContactAdapter
+
+    // طابور الإرسال الجماعي / حسب الاختيار
+    private val batchQueue = mutableListOf<ContactItem>()
+    private var batchIndex = 0
+    private var isBatchRunning = false
+
+    private var pendingContactDialogCallback: (() -> Unit)? = null
 
     private val pickImageLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -80,16 +103,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val requestContactsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted: Boolean ->
+        if (granted) {
+            loadDeviceContacts()
+            pendingContactDialogCallback?.invoke()
+        } else {
+            Toast.makeText(this, "يمكنك الإدخال يدوياً أو السماح بالوصول لجهات الاتصال", Toast.LENGTH_SHORT).show()
+            pendingContactDialogCallback?.invoke()
+        }
+        pendingContactDialogCallback = null
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        isDarkMode = loadDarkModePref()
         bindViews()
         setupData()
         setupListeners()
+        applyThemeMode()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (isBatchRunning && batchIndex < batchQueue.size) {
+            val remaining = batchQueue.size - batchIndex
+            AlertDialog.Builder(this)
+                .setTitle("إرسال جماعي مستمر")
+                .setMessage("متبقي $remaining جهة اتصال. هل تريد إرسال التالي الآن؟")
+                .setPositiveButton("إرسال التالي") { _, _ ->
+                    sendNextInBatch()
+                }
+                .setNegativeButton("إيقاف") { _, _ ->
+                    stopBatchSending()
+                }
+                .setCancelable(false)
+                .show()
+        }
     }
 
     private fun bindViews() {
+        rootLayout = findViewById<View>(android.R.id.content) as ViewGroup
         etSearch = findViewById(R.id.etSearch)
         spCategory = findViewById(R.id.spCategory)
         etCountryCode = findViewById(R.id.etCountryCode)
@@ -105,6 +162,77 @@ class MainActivity : AppCompatActivity() {
         btnBackup = findViewById(R.id.btnBackup)
         rvContacts = findViewById(R.id.rvContacts)
         tvStats = findViewById(R.id.tvStats)
+
+        // إضافة زر الوضع الليلي برمجياً بجانب زر النسخ الاحتياطي دون كسر التخطيط الحالي
+        (btnBackup.parent as? ViewGroup)?.let { parent ->
+            val darkBtn = Button(this).apply {
+                text = if (isDarkMode) "الوضع النهاري" else "الوضع الليلي"
+                setOnClickListener {
+                    isDarkMode = !isDarkMode
+                    saveDarkModePref(isDarkMode)
+                    applyThemeMode()
+                }
+            }
+            parent.addView(darkBtn)
+            btnDarkMode = darkBtn
+        }
+    }
+
+    private fun loadDarkModePref(): Boolean {
+        val prefs = getSharedPreferences("wa_standalone_prefs", Context.MODE_PRIVATE)
+        return prefs.getBoolean("dark_mode", false)
+    }
+
+    private fun saveDarkModePref(enabled: Boolean) {
+        val prefs = getSharedPreferences("wa_standalone_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putBoolean("dark_mode", enabled).apply()
+    }
+
+    private fun applyThemeMode() {
+        btnDarkMode?.text = if (isDarkMode) "الوضع النهاري" else "الوضع الليلي"
+        val bgMain = if (isDarkMode) Color.parseColor("#121212") else Color.parseColor("#FFFFFF")
+        val surfaceBg = if (isDarkMode) Color.parseColor("#1E1E1E") else Color.parseColor("#F5F5F5")
+        val textPrimary = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
+        val textHint = if (isDarkMode) Color.parseColor("#9E9E9E") else Color.parseColor("#757575")
+        val btnBg = if (isDarkMode) Color.parseColor("#2A2A2A") else Color.parseColor("#E0E0E0")
+
+        applyThemeRecursive(rootLayout, bgMain, surfaceBg, textPrimary, textHint, btnBg)
+        adapter.notifyDataSetChanged()
+    }
+
+    private fun applyThemeRecursive(
+        view: View,
+        bgMain: Int,
+        surfaceBg: Int,
+        textPrimary: Int,
+        textHint: Int,
+        btnBg: Int
+    ) {
+        when (view) {
+            is Button -> {
+                view.setBackgroundColor(btnBg)
+                view.setTextColor(textPrimary)
+            }
+            is EditText -> {
+                view.setBackgroundColor(surfaceBg)
+                view.setTextColor(textPrimary)
+                view.setHintTextColor(textHint)
+            }
+            is CheckBox -> {
+                view.setTextColor(textPrimary)
+            }
+            is TextView -> {
+                view.setTextColor(textPrimary)
+            }
+            is ViewGroup -> {
+                if (view.parent == null || view.id == android.R.id.content) {
+                    view.setBackgroundColor(bgMain)
+                }
+                for (i in 0 until view.childCount) {
+                    applyThemeRecursive(view.getChildAt(i), bgMain, surfaceBg, textPrimary, textHint, btnBg)
+                }
+            }
+        }
     }
 
     private fun setupData() {
@@ -113,6 +241,7 @@ class MainActivity : AppCompatActivity() {
         allContacts.addAll(LocalStorageHelper.loadContacts(this))
 
         adapter = ContactAdapter(filteredContacts) { contact ->
+            stopBatchSending()
             sendSingleContact(contact)
         }
         rvContacts.layoutManager = LinearLayoutManager(this)
@@ -166,23 +295,61 @@ class MainActivity : AppCompatActivity() {
             updateStats()
         }
 
+        // إرسال جماعي أو حسب الاختيار:
+        // إذا وُجد محددون يُرسل لهم، وإلا إذا لم يُحدد أحد يُرسل للقائمة المعروضة
         btnSendNext.setOnClickListener {
-            val next = filteredContacts.firstOrNull { it.isSelected && !it.isSent }
-                ?: filteredContacts.firstOrNull { it.isSelected }
-            if (next == null) {
-                Toast.makeText(this, "حدد جهة اتصال أولاً", Toast.LENGTH_SHORT).show()
-            } else {
-                sendSingleContact(next)
+            val selectedTargets = filteredContacts.filter { it.isSelected }
+            val targets = if (selectedTargets.isNotEmpty()) selectedTargets else filteredContacts.toList()
+
+            if (targets.isEmpty()) {
+                Toast.makeText(this, "لا توجد جهات اتصال للإرسال", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
+
+            val modeLabel = if (selectedTargets.isNotEmpty()) {
+                "حسب الاختيار (${targets.size} جهة)"
+            } else {
+                "إرسال جماعي للقائمة المعروضة (${targets.size} جهة)"
+            }
+
+            AlertDialog.Builder(this)
+                .setTitle("تأكيد الإرسال")
+                .setMessage("سيتم البدء بـ $modeLabel. سيتم فتح واتساب لكل جهة بالترتيب.")
+                .setPositiveButton("بدء الإرسال") { _, _ ->
+                    batchQueue.clear()
+                    batchQueue.addAll(targets)
+                    batchIndex = 0
+                    isBatchRunning = true
+                    sendNextInBatch()
+                }
+                .setNegativeButton("إلغاء", null)
+                .show()
         }
 
         btnAddContact.setOnClickListener {
-            showAddContactDialog()
+            openAddContactWithDeviceSuggestions()
         }
 
         btnBackup.setOnClickListener {
             showBackupMenu()
         }
+    }
+
+    private fun sendNextInBatch() {
+        if (!isBatchRunning || batchIndex >= batchQueue.size) {
+            stopBatchSending()
+            Toast.makeText(this, "اكتمل الإرسال", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val current = batchQueue[batchIndex]
+        batchIndex++
+        sendSingleContact(current)
+    }
+
+    private fun stopBatchSending() {
+        isBatchRunning = false
+        batchQueue.clear()
+        batchIndex = 0
     }
 
     private fun sendSingleContact(contact: ContactItem) {
@@ -199,6 +366,150 @@ class MainActivity : AppCompatActivity() {
             imageUri = selectedImageUri,
             useBusinessApp = cbBusiness.isChecked
         )
+    }
+
+    private fun openAddContactWithDeviceSuggestions() {
+        val hasPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (hasPermission) {
+            if (deviceContactsCache.isEmpty()) {
+                loadDeviceContacts()
+            }
+            showAddContactDialog()
+        } else {
+            pendingContactDialogCallback = { showAddContactDialog() }
+            requestContactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+        }
+    }
+
+    private fun loadDeviceContacts() {
+        deviceContactsCache.clear()
+        val grouped = linkedMapOf<String, MutableSet<String>>()
+
+        try {
+            contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                null,
+                null,
+                ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " ASC"
+            )?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                val phoneIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameIdx)?.trim().orEmpty()
+                    val rawPhone = cursor.getString(phoneIdx)?.trim().orEmpty()
+                    if (name.isNotEmpty() && rawPhone.isNotEmpty()) {
+                        val set = grouped.getOrPut(name) { linkedSetOf() }
+                        set.add(rawPhone)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        grouped.forEach { (name, phones) ->
+            deviceContactsCache.add(DeviceContactEntry(name = name, phones = phones.toList()))
+        }
+    }
+
+    private fun showAddContactDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+
+        val etName = AutoCompleteTextView(this).apply {
+            hint = "الاسم (اكتب للبحث من جهات الاتصال)"
+            threshold = 1
+        }
+        val etPhone = EditText(this).apply {
+            hint = "رقم الهاتف (مثال: 77xxxxxxx)"
+        }
+        val etCat = EditText(this).apply {
+            hint = "التصنيف (مثال: عملاء، محصلين)"
+        }
+
+        if (deviceContactsCache.isNotEmpty()) {
+            val suggestions = deviceContactsCache.map { entry ->
+                if (entry.phones.size > 1) "${entry.name} (${entry.phones.size} أرقام)" else entry.name
+            }
+            etName.setAdapter(
+                ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, suggestions)
+            )
+            etName.setOnItemClickListener { _, _, position, _ ->
+                val clickedText = etName.adapter.getItem(position)?.toString().orEmpty()
+                val matched = deviceContactsCache.firstOrNull { entry ->
+                    val label = if (entry.phones.size > 1) {
+                        "${entry.name} (${entry.phones.size} أرقام)"
+                    } else {
+                        entry.name
+                    }
+                    label == clickedText || entry.name == clickedText
+                }
+                if (matched != null) {
+                    etName.setText(matched.name)
+                    etName.setSelection(matched.name.length)
+                    if (matched.phones.size == 1) {
+                        etPhone.setText(matched.phones.first())
+                    } else if (matched.phones.size > 1) {
+                        showPhoneChooserDialog(matched.name, matched.phones) { chosenPhone ->
+                            etPhone.setText(chosenPhone)
+                        }
+                    }
+                }
+            }
+        }
+
+        layout.addView(etName)
+        layout.addView(etPhone)
+        layout.addView(etCat)
+
+        AlertDialog.Builder(this)
+            .setTitle("إضافة جهة اتصال")
+            .setView(layout)
+            .setPositiveButton("حفظ") { _, _ ->
+                val name = etName.text.toString().trim()
+                val phone = WhatsAppShareHelper.formatPhone(
+                    etPhone.text.toString(),
+                    etCountryCode.text.toString().ifBlank { "967" }
+                )
+                val cat = etCat.text.toString().trim().ifEmpty { "عام" }
+                if (name.isNotEmpty() && phone.isNotEmpty()) {
+                    allContacts.add(
+                        ContactItem(
+                            id = System.currentTimeMillis().toString(),
+                            name = name,
+                            phone = phone,
+                            category = cat
+                        )
+                    )
+                    LocalStorageHelper.saveContacts(this, allContacts)
+                    refreshCategories()
+                    applyFilter()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun showPhoneChooserDialog(
+        contactName: String,
+        phones: List<String>,
+        onPhoneSelected: (String) -> Unit
+    ) {
+        val items = phones.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("اختر رقماً لـ: $contactName")
+            .setItems(items) { _, which ->
+                onPhoneSelected(items[which])
+            }
+            .show()
     }
 
     private fun refreshCategories() {
@@ -231,46 +542,6 @@ class MainActivity : AppCompatActivity() {
         val selectedCount = filteredContacts.count { it.isSelected }
         val sentCount = filteredContacts.count { it.isSent }
         tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount"
-    }
-
-    private fun showAddContactDialog() {
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 24, 40, 12)
-        }
-        val etName = EditText(this).apply { hint = "الاسم" }
-        val etPhone = EditText(this).apply { hint = "رقم الهاتف (مثال: 77xxxxxxx)" }
-        val etCat = EditText(this).apply { hint = "التصنيف (مثال: عملاء، محصلين)" }
-        layout.addView(etName)
-        layout.addView(etPhone)
-        layout.addView(etCat)
-
-        AlertDialog.Builder(this)
-            .setTitle("إضافة جهة اتصال")
-            .setView(layout)
-            .setPositiveButton("حفظ") { _, _ ->
-                val name = etName.text.toString().trim()
-                val phone = WhatsAppShareHelper.formatPhone(
-                    etPhone.text.toString(),
-                    etCountryCode.text.toString().ifBlank { "967" }
-                )
-                val cat = etCat.text.toString().trim().ifEmpty { "عام" }
-                if (name.isNotEmpty() && phone.isNotEmpty()) {
-                    allContacts.add(
-                        ContactItem(
-                            id = System.currentTimeMillis().toString(),
-                            name = name,
-                            phone = phone,
-                            category = cat
-                        )
-                    )
-                    LocalStorageHelper.saveContacts(this, allContacts)
-                    refreshCategories()
-                    applyFilter()
-                }
-            }
-            .setNegativeButton("إلغاء", null)
-            .show()
     }
 
     private fun showBackupMenu() {
@@ -338,6 +609,14 @@ class MainActivity : AppCompatActivity() {
 
             holder.tvName.text = if (item.isSent) "✓ ${item.name}" else item.name
             holder.tvSub.text = "${item.phone} • ${item.category}"
+
+            val textColor = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
+            val btnBg = if (isDarkMode) Color.parseColor("#2A2A2A") else Color.parseColor("#E0E0E0")
+            holder.tvName.setTextColor(textColor)
+            holder.tvSub.setTextColor(textColor)
+            holder.cbSelect.setTextColor(textColor)
+            holder.btnSend.setBackgroundColor(btnBg)
+            holder.btnSend.setTextColor(textColor)
 
             holder.btnSend.setOnClickListener {
                 onSendClick(item)
