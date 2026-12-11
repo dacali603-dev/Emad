@@ -68,7 +68,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                 context,
                 (System.currentTimeMillis() % Int.MAX_VALUE).toInt(),
                 openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.IMMUTABLE
+                PendingIntent.FLAG_UPDATE_CURRENT
             )
 
             val notif = NotificationCompat.Builder(context, channelId)
@@ -1269,7 +1269,7 @@ class MainActivity : AppCompatActivity() {
             this,
             reqCode,
             intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            PendingIntent.FLAG_UPDATE_CURRENT
         )
 
         try {
