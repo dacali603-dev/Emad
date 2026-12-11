@@ -2118,7 +2118,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         attachNameAndContactPicker(layout, etName, "", etPhone = etPhone)
-        layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, "عام")
         val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, currentDayArabic(), "مرة واحدة", "")
 
@@ -2181,7 +2180,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         attachNameAndContactPicker(layout, etName, contact.name, etPhone = etPhone)
-        layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, contact.category)
         val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, meta.day, meta.repeat, meta.scheduledTime)
 
