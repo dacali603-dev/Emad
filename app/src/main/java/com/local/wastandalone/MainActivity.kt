@@ -101,6 +101,12 @@ class MainActivity : AppCompatActivity() {
         var isActive: Boolean = true
     )
 
+    private data class ScheduleContactCandidate(
+        val displayLabel: String,
+        val name: String,
+        val phones: List<String>
+    )
+
     private lateinit var rootLayout: ViewGroup
     private lateinit var etSearch: EditText
     private lateinit var spCategory: Spinner
@@ -676,22 +682,70 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddScheduleDialog() {
+        val hasContactsPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasContactsPerm && deviceContactsCache.isEmpty()) {
+            loadDeviceContacts()
+        }
+
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 24, 40, 12)
         }
 
-        val etName = EditText(this).apply {
-            hint = "اسم الجهة"
-            if (allContacts.isNotEmpty()) setText(allContacts.first().name)
+        val etName = AutoCompleteTextView(this).apply {
+            hint = "اسم الجهة (اكتب للبحث من جهات الاتصال)"
+            threshold = 1
         }
         val etPhone = EditText(this).apply {
             hint = "رقم الهاتف"
-            if (allContacts.isNotEmpty()) setText(allContacts.first().phone)
         }
         val etMsg = EditText(this).apply {
             hint = "نص الرسالة المجدولة (يُتجاهل إذا أرفقت صورة)"
             setText(etMessage.text.toString())
+        }
+
+        val candidates = mutableListOf<ScheduleContactCandidate>()
+
+        allContacts.groupBy { it.name.trim() }
+            .filter { it.key.isNotEmpty() }
+            .forEach { (name, list) ->
+                val phones = list.map { it.phone }.distinct()
+                val label = if (phones.size > 1) "$name (${phones.size} أرقام)" else name
+                candidates.add(ScheduleContactCandidate(label, name, phones))
+            }
+
+        deviceContactsCache.forEach { dev ->
+            if (candidates.none { it.name.equals(dev.name, ignoreCase = true) }) {
+                val label = if (dev.phones.size > 1) "${dev.name} (${dev.phones.size} أرقام)" else dev.name
+                candidates.add(ScheduleContactCandidate(label, dev.name, dev.phones))
+            }
+        }
+
+        if (candidates.isNotEmpty()) {
+            val suggestions = candidates.map { it.displayLabel }
+            etName.setAdapter(
+                ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, suggestions)
+            )
+            etName.setOnItemClickListener { _, _, position, _ ->
+                val clickedText = etName.adapter.getItem(position)?.toString().orEmpty()
+                val matched = candidates.firstOrNull {
+                    it.displayLabel == clickedText || it.name == clickedText
+                }
+                if (matched != null) {
+                    etName.setText(matched.name)
+                    etName.setSelection(matched.name.length)
+                    if (matched.phones.size == 1) {
+                        etPhone.setText(matched.phones.first())
+                    } else if (matched.phones.size > 1) {
+                        showPhoneChooserDialog(matched.name, matched.phones) { chosenPhone ->
+                            etPhone.setText(chosenPhone)
+                        }
+                    }
+                }
+            }
         }
 
         val spDay = Spinner(this).apply {
@@ -854,7 +908,6 @@ class MainActivity : AppCompatActivity() {
         adapter.notifyDataSetChanged()
         updateStats()
 
-        // عند وجود صورة مرفقة: إرسال الصورة فقط بدون أي نصوص أو بيانات إضافية
         val hasImage = selectedImageUri != null
         val textToSend = if (hasImage) "" else etMessage.text.toString()
 
@@ -1352,10 +1405,8 @@ class MainActivity : AppCompatActivity() {
                 holder.ivThumb.visibility = View.GONE
             }
 
-            // الاسم فقط بدون رقم الهاتف
             holder.tvName.text = if (item.isSent) "✓ ${item.name}" else item.name
 
-            // اليوم والتكرار والوقت فقط بدون رقم الهاتف
             val timePart = if (meta.scheduledTime.isNotBlank()) " • ${meta.scheduledTime}" else ""
             holder.tvSub.text = "${meta.day} • ${meta.repeat}$timePart"
 
