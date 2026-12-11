@@ -696,8 +696,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val etName = AutoCompleteTextView(this).apply {
-            hint = "اسم الجهة (اكتب للبحث من جهات الاتصال)"
-            threshold = 1
+            hint = "اسم الجهة (اكتب أو اضغط لاقتراح جهات الاتصال)"
+            threshold = 0
         }
         val etPhone = EditText(this).apply {
             hint = "رقم الهاتف"
@@ -726,9 +726,20 @@ class MainActivity : AppCompatActivity() {
 
         if (candidates.isNotEmpty()) {
             val suggestions = candidates.map { it.displayLabel }
-            etName.setAdapter(
-                ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, suggestions)
+            val suggestionAdapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_dropdown_item_1line,
+                suggestions
             )
+            etName.setAdapter(suggestionAdapter)
+            etName.setOnClickListener {
+                etName.showDropDown()
+            }
+            etName.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    etName.post { etName.showDropDown() }
+                }
+            }
             etName.setOnItemClickListener { _, _, position, _ ->
                 val clickedText = etName.adapter.getItem(position)?.toString().orEmpty()
                 val matched = candidates.firstOrNull {
