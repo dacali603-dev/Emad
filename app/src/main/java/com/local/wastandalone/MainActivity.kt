@@ -60,6 +60,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
 
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("open_due_schedules", true)
             }
             val pi = PendingIntent.getActivity(
                 context,
@@ -378,13 +379,13 @@ class MainActivity : AppCompatActivity() {
         refreshPendingButtonText()
     }
 
-    private fun enqueuePendingOffline(contact: ContactItem, msg: String) {
-        if (pendingOfflineQueue.none { it.phone == contact.phone && it.messageText == msg }) {
+    private fun enqueuePendingOffline(contactName: String, phone: String, msg: String) {
+        if (pendingOfflineQueue.none { it.phone == phone && it.messageText == msg }) {
             pendingOfflineQueue.add(
                 PendingOfflineItem(
                     id = System.currentTimeMillis().toString(),
-                    contactName = contact.name,
-                    phone = contact.phone,
+                    contactName = contactName,
+                    phone = phone,
                     messageText = msg,
                     createdAt = "${currentDayArabic()} • ${currentTimeString()}"
                 )
@@ -423,22 +424,15 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "لا توجد رسائل معلّقة", Toast.LENGTH_SHORT).show()
             return
         }
-        val items = pendingOfflineQueue.map { p ->
-            ContactItem(
-                id = p.id,
-                name = p.contactName,
-                phone = p.phone,
-                category = "معلّق"
-            )
-        }
-        pendingOfflineQueue.clear()
+        val first = pendingOfflineQueue.first()
+        pendingOfflineQueue.removeAt(0)
         savePendingOfflineQueue()
-
-        batchQueue.clear()
-        batchQueue.addAll(items)
-        batchIndex = 0
-        isBatchRunning = true
-        sendNextInBatch()
+        dispatchToWhatsAppDirect(
+            contactName = first.contactName,
+            phone = first.phone,
+            messageText = first.messageText,
+            allowImage = false
+        )
     }
 
     private fun showPendingOfflineDialog() {
@@ -447,7 +441,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val labels = pendingOfflineQueue.map { p ->
-            "${p.contactName} (${p.createdAt})"
+            val preview = if (p.messageText.isNotBlank()) " — \"${p.messageText}\"" else ""
+            "${p.contactName} (${p.createdAt})$preview"
         }.toTypedArray()
 
         AlertDialog.Builder(this)
@@ -456,10 +451,14 @@ class MainActivity : AppCompatActivity() {
                 val p = pendingOfflineQueue[which]
                 pendingOfflineQueue.removeAt(which)
                 savePendingOfflineQueue()
-                val c = ContactItem(id = p.id, name = p.contactName, phone = p.phone, category = "معلّق")
-                sendSingleContact(c)
+                dispatchToWhatsAppDirect(
+                    contactName = p.contactName,
+                    phone = p.phone,
+                    messageText = p.messageText,
+                    allowImage = false
+                )
             }
-            .setPositiveButton("إرسال الكل الآن") { _, _ ->
+            .setPositiveButton("إرسال الأولى الآن") { _, _ ->
                 sendPendingOfflineQueue()
             }
             .setNegativeButton("إغلاق", null)
@@ -603,6 +602,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun executeScheduledItem(item: ScheduledMessageItem) {
+        if (item.repeat == "مرة واحدة") {
+            item.isActive = false
+        }
+        saveMessageSchedules()
+        if (item.isActive) {
+            scheduleSystemAlarm(item)
+        }
+        refreshScheduleButtonText()
+        updateStats()
+
+        dispatchToWhatsAppDirect(
+            contactName = item.contactName,
+            phone = item.phone,
+            messageText = item.messageText,
+            allowImage = false
+        )
+    }
+
     private fun checkDueSchedulesOnOpen() {
         val nowCal = Calendar.getInstance()
         val nowMinutes = nowCal.get(Calendar.HOUR_OF_DAY) * 60 + nowCal.get(Calendar.MINUTE)
@@ -617,31 +635,12 @@ class MainActivity : AppCompatActivity() {
 
         if (dueItems.isNotEmpty() && !isFinishing) {
             val firstDue = dueItems.first()
+            val msgPreview = if (firstDue.messageText.isNotBlank()) "\nالرسالة: ${firstDue.messageText}" else ""
             AlertDialog.Builder(this)
                 .setTitle("رسالة مجدولة مستحقة")
-                .setMessage("الجهة: ${firstDue.contactName}\nالوقت: ${firstDue.timeFormatted} • ${firstDue.repeat}\nهل تريد إرسالها الآن؟")
-                .setPositiveButton("إرسال الآن") { _, _ ->
-                    val targetContact = ContactItem(
-                        id = firstDue.id,
-                        name = firstDue.contactName,
-                        phone = firstDue.phone,
-                        category = "مجدول"
-                    )
-                    if (firstDue.repeat == "مرة واحدة") {
-                        firstDue.isActive = false
-                    }
-                    saveMessageSchedules()
-                    if (firstDue.isActive) {
-                        scheduleSystemAlarm(firstDue)
-                    }
-                    val oldMsg = etMessage.text.toString()
-                    if (firstDue.messageText.isNotBlank() && selectedImageUri == null) {
-                        etMessage.setText(firstDue.messageText)
-                    }
-                    sendSingleContact(targetContact)
-                    if (selectedImageUri == null) {
-                        etMessage.setText(oldMsg)
-                    }
+                .setMessage("الجهة: ${firstDue.contactName}\nالوقت: ${firstDue.timeFormatted} • ${firstDue.repeat}$msgPreview\n\nسيتم فتح محادثة الشخص في واتساب حتى لو كان الإنترنت مغلقاً.")
+                .setPositiveButton("فتح وإرسال الآن") { _, _ ->
+                    executeScheduledItem(firstDue)
                 }
                 .setNegativeButton("لاحقاً", null)
                 .show()
@@ -896,7 +895,7 @@ class MainActivity : AppCompatActivity() {
     private fun showSchedulesManagerDialog() {
         val actions = arrayOf(
             "+ إضافة رسالة مجدولة جديدة (وقت + يوم + تكرار)",
-            "عرض / إدارة الرسائل المجدولة (${messageSchedules.size})"
+            "عرض / تعديل / إرسال الرسائل المجدولة (${messageSchedules.size})"
         )
         AlertDialog.Builder(this)
             .setTitle("جدولة الرسائل")
@@ -1062,6 +1061,100 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showEditScheduleDialog(item: ScheduledMessageItem, index: Int) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+
+        val etName = EditText(this).apply {
+            hint = "اسم الجهة"
+            setText(item.contactName)
+        }
+        val etPhone = EditText(this).apply {
+            hint = "رقم الهاتف"
+            setText(item.phone)
+        }
+        val etMsg = EditText(this).apply {
+            hint = "محتوى الرسالة المجدولة"
+            setText(item.messageText)
+            minLines = 2
+        }
+
+        val spDay = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
+            val idx = daysList.indexOf(item.day)
+            if (idx >= 0) setSelection(idx)
+        }
+
+        val spRepeat = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, repeatList)
+            val idx = repeatList.indexOf(item.repeat)
+            if (idx >= 0) setSelection(idx)
+        }
+
+        var pickedHour = item.hourOfDay
+        var pickedMinute = item.minute
+
+        val btnPickTime = Button(this).apply {
+            text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
+            setOnClickListener {
+                TimePickerDialog(
+                    this@MainActivity,
+                    { _, h, m ->
+                        pickedHour = h
+                        pickedMinute = m
+                        text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
+                    },
+                    pickedHour,
+                    pickedMinute,
+                    false
+                ).show()
+            }
+        }
+
+        layout.addView(etName)
+        layout.addView(etPhone)
+        layout.addView(TextView(this).apply { text = "محتوى الرسالة:" })
+        layout.addView(etMsg)
+        layout.addView(TextView(this).apply { text = "اليوم:" })
+        layout.addView(spDay)
+        layout.addView(TextView(this).apply { text = "التكرار:" })
+        layout.addView(spRepeat)
+        layout.addView(btnPickTime)
+
+        AlertDialog.Builder(this)
+            .setTitle("تعديل الرسالة المجدولة")
+            .setView(layout)
+            .setPositiveButton("حفظ التعديل") { _, _ ->
+                val newName = etName.text.toString().trim().ifEmpty { item.contactName }
+                val newPhone = WhatsAppShareHelper.formatPhone(
+                    etPhone.text.toString(),
+                    etCountryCode.text.toString().ifBlank { "967" }
+                ).ifEmpty { item.phone }
+                val updated = item.copy(
+                    contactName = newName,
+                    phone = newPhone,
+                    messageText = etMsg.text.toString(),
+                    day = spDay.selectedItem?.toString() ?: item.day,
+                    repeat = spRepeat.selectedItem?.toString() ?: item.repeat,
+                    hourOfDay = pickedHour,
+                    minute = pickedMinute,
+                    timeFormatted = formatHourMinute(pickedHour, pickedMinute),
+                    isActive = true
+                )
+                if (index in messageSchedules.indices) {
+                    messageSchedules[index] = updated
+                }
+                saveMessageSchedules()
+                scheduleSystemAlarm(updated)
+                refreshScheduleButtonText()
+                Toast.makeText(this, "تم تحديث الرسالة المجدولة", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
     private fun showScheduledListDialog() {
         if (messageSchedules.isEmpty()) {
             Toast.makeText(this, "لا توجد رسائل مجدولة حالياً", Toast.LENGTH_SHORT).show()
@@ -1069,41 +1162,33 @@ class MainActivity : AppCompatActivity() {
         }
         val labels = messageSchedules.map { s ->
             val state = if (s.isActive) "نشط" else "متوقف"
-            "${s.contactName} | ${s.day} • ${s.timeFormatted} • ${s.repeat} ($state)"
+            val content = if (s.messageText.isNotBlank()) "\nالرسالة: ${s.messageText}" else "\nالرسالة: (بدون نص)"
+            "${s.contactName} | ${s.day} • ${s.timeFormatted} • ${s.repeat} ($state)$content"
         }.toTypedArray()
 
         AlertDialog.Builder(this)
-            .setTitle("الرسائل المجدولة (اضغط لإدارة العنصر)")
+            .setTitle("الرسائل المجدولة (اضغط لتعديل أو إرسال)")
             .setItems(labels) { _, which ->
                 val target = messageSchedules[which]
                 val opts = arrayOf(
+                    "تعديل الرسالة والوقت",
+                    "إرسال الآن إلى واتساب (حتى بلا نت)",
                     if (target.isActive) "إيقاف التفعيل" else "تفعيل الجدول",
-                    "إرسال الآن",
                     "حذف من الجدول"
                 )
                 AlertDialog.Builder(this)
                     .setTitle(target.contactName)
                     .setItems(opts) { _, optIdx ->
                         when (optIdx) {
-                            0 -> {
+                            0 -> showEditScheduleDialog(target, which)
+                            1 -> executeScheduledItem(target)
+                            2 -> {
                                 target.isActive = !target.isActive
                                 saveMessageSchedules()
                                 if (target.isActive) scheduleSystemAlarm(target)
                                 refreshScheduleButtonText()
                             }
-                            1 -> {
-                                val c = ContactItem(
-                                    id = target.id,
-                                    name = target.contactName,
-                                    phone = target.phone,
-                                    category = "مجدول"
-                                )
-                                if (target.repeat == "مرة واحدة") target.isActive = false
-                                saveMessageSchedules()
-                                refreshScheduleButtonText()
-                                sendSingleContact(c)
-                            }
-                            2 -> {
+                            3 -> {
                                 messageSchedules.removeAt(which)
                                 saveMessageSchedules()
                                 refreshScheduleButtonText()
@@ -1114,6 +1199,59 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("إغلاق", null)
             .show()
+    }
+
+    private fun dispatchToWhatsAppDirect(
+        contactName: String,
+        phone: String,
+        messageText: String,
+        allowImage: Boolean
+    ) {
+        if (!isInternetConnected()) {
+            enqueuePendingOffline(contactName, phone, messageText)
+        }
+
+        val tempContact = ContactItem(
+            id = System.currentTimeMillis().toString(),
+            name = contactName,
+            phone = phone,
+            category = "مجدول",
+            isSent = true
+        )
+
+        val hasImage = allowImage && selectedImageUri != null
+        val textToSend = if (hasImage) "" else messageText
+
+        if (hasImage && selectedImageUri != null) {
+            try {
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/*"
+                    putExtra(Intent.EXTRA_STREAM, selectedImageUri)
+                    val cleanDigits = phone.filter { it.isDigit() }
+                    if (cleanDigits.isNotEmpty()) {
+                        putExtra("jid", "$cleanDigits@s.whatsapp.net")
+                    }
+                    setPackage(if (cbBusiness.isChecked) "com.whatsapp.w4b" else "com.whatsapp")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(shareIntent)
+                return
+            } catch (_: Exception) {
+            }
+        }
+
+        try {
+            WhatsAppShareHelper.sendToContact(
+                context = this,
+                contact = tempContact,
+                countryCode = etCountryCode.text.toString().ifBlank { "967" },
+                messageTemplate = textToSend,
+                imageUri = if (allowImage) selectedImageUri else null,
+                useBusinessApp = cbBusiness.isChecked
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, "تعذر فتح محادثة واتساب لهذا الرقم", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun sendNextInBatch() {
@@ -1145,45 +1283,17 @@ class MainActivity : AppCompatActivity() {
         val hasImage = selectedImageUri != null
         val textToSend = if (hasImage) "" else etMessage.text.toString()
 
-        if (!isInternetConnected()) {
-            enqueuePendingOffline(contact, textToSend)
-        }
-
         contact.isSent = true
         LocalStorageHelper.saveContacts(this, allContacts)
         adapter.notifyDataSetChanged()
         updateStats()
 
-        if (hasImage && selectedImageUri != null) {
-            try {
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "image/*"
-                    putExtra(Intent.EXTRA_STREAM, selectedImageUri)
-                    val cleanDigits = contact.phone.filter { it.isDigit() }
-                    if (cleanDigits.isNotEmpty()) {
-                        putExtra("jid", "$cleanDigits@s.whatsapp.net")
-                    }
-                    setPackage(if (cbBusiness.isChecked) "com.whatsapp.w4b" else "com.whatsapp")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(shareIntent)
-                return
-            } catch (_: Exception) {
-            }
-        }
-
-        try {
-            WhatsAppShareHelper.sendToContact(
-                context = this,
-                contact = contact,
-                countryCode = etCountryCode.text.toString().ifBlank { "967" },
-                messageTemplate = textToSend,
-                imageUri = selectedImageUri,
-                useBusinessApp = cbBusiness.isChecked
-            )
-        } catch (_: Exception) {
-            Toast.makeText(this, "تعذر فتح واتساب لهذا الرقم", Toast.LENGTH_SHORT).show()
-        }
+        dispatchToWhatsAppDirect(
+            contactName = contact.name,
+            phone = contact.phone,
+            messageText = textToSend,
+            allowImage = true
+        )
     }
 
     private fun openAddContactWithDeviceSuggestions() {
