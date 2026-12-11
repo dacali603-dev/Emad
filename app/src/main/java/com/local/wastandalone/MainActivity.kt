@@ -398,11 +398,75 @@ class MainActivity : AppCompatActivity() {
                 return@runWithDeviceContacts
             }
 
-            val labels = candidates.map { it.displayLabel }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle("اختر الاسم من جهات الاتصال (${candidates.size})")
-                .setItems(labels) { _, which ->
-                    val chosen = candidates[which]
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(32, 20, 32, 8)
+            }
+
+            val tvCount = TextView(this).apply {
+                text = "عدد النتائج: ${candidates.size}"
+                setPadding(4, 0, 4, 8)
+            }
+
+            val etFilter = EditText(this).apply {
+                hint = "ابحث بالاسم أو الرقم..."
+                setText(etNameTarget.text.toString())
+                setSelection(text.length)
+            }
+
+            val lvResults = ListView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    650
+                )
+            }
+
+            var currentFiltered = candidates.toList()
+            val listAdapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_list_item_1,
+                currentFiltered.map { it.displayLabel }.toMutableList()
+            )
+            lvResults.adapter = listAdapter
+
+            fun applyPickerSearch(queryText: String) {
+                val q = queryText.trim().lowercase()
+                currentFiltered = if (q.isEmpty()) {
+                    candidates.toList()
+                } else {
+                    candidates.filter { item ->
+                        item.name.lowercase().contains(q) ||
+                            item.displayLabel.lowercase().contains(q) ||
+                            item.phones.any { it.contains(q) }
+                    }
+                }
+                tvCount.text = "عدد النتائج: ${currentFiltered.size}"
+                listAdapter.clear()
+                listAdapter.addAll(currentFiltered.map { it.displayLabel })
+                listAdapter.notifyDataSetChanged()
+            }
+
+            etFilter.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    applyPickerSearch(s?.toString().orEmpty())
+                }
+            })
+
+            box.addView(etFilter)
+            box.addView(tvCount)
+            box.addView(lvResults)
+
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("ابحث واختر الاسم (${candidates.size})")
+                .setView(box)
+                .setNegativeButton("إغلاق", null)
+                .create()
+
+            lvResults.setOnItemClickListener { _, _, position, _ ->
+                if (position in currentFiltered.indices) {
+                    val chosen = currentFiltered[position]
                     etNameTarget.setText(chosen.name)
                     etNameTarget.setSelection(chosen.name.length)
                     if (etPhoneTarget != null && chosen.phones.isNotEmpty()) {
@@ -414,9 +478,12 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
+                    dialog.dismiss()
                 }
-                .setNegativeButton("إلغاء", null)
-                .show()
+            }
+
+            applyPickerSearch(etFilter.text.toString())
+            dialog.show()
         }
     }
 
@@ -426,50 +493,8 @@ class MainActivity : AppCompatActivity() {
         initialName: String,
         etPhone: EditText? = null
     ) {
-        val names = allKnownNamesList()
-        if (names.isNotEmpty()) {
-            val spinnerItems = mutableListOf("اختر الاسم من القائمة...")
-            spinnerItems.addAll(names)
-            val spName = Spinner(this).apply {
-                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, spinnerItems)
-                val matchIdx = spinnerItems.indexOfFirst { it.equals(initialName, ignoreCase = true) }
-                if (matchIdx > 0) setSelection(matchIdx)
-                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                        if (position > 0) {
-                            val selectedName = spinnerItems[position]
-                            etName.setText(selectedName)
-                            if (etPhone != null) {
-                                val matchedDev = deviceContactsCache.firstOrNull {
-                                    it.name.equals(selectedName, ignoreCase = true)
-                                }
-                                if (matchedDev != null && matchedDev.phones.isNotEmpty()) {
-                                    if (matchedDev.phones.size == 1) {
-                                        etPhone.setText(matchedDev.phones.first())
-                                    } else {
-                                        showPhoneChooserDialog(matchedDev.name, matchedDev.phones) { p ->
-                                            etPhone.setText(p)
-                                        }
-                                    }
-                                } else {
-                                    val matchedLocal = allContacts.firstOrNull {
-                                        it.name.equals(selectedName, ignoreCase = true)
-                                    }
-                                    if (matchedLocal != null && matchedLocal.phone.isNotBlank()) {
-                                        etPhone.setText(matchedLocal.phone)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    override fun onNothingSelected(parent: AdapterView<*>?) {}
-                }
-            }
-            parentLayout.addView(spName)
-        }
-
         val btnPickContactName = Button(this).apply {
-            text = "اختيار من جهات الاتصال"
+            text = "بحث واختيار من جهات الاتصال"
             setOnClickListener {
                 showContactPickerForName(etName, etPhone)
             }
@@ -502,44 +527,93 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val filteredEntries = if (typedFilter.isEmpty()) {
-                entries.entries.toList()
-            } else {
-                entries.entries.filter { (lbl, valStr) ->
-                    lbl.lowercase().contains(typedFilter) || valStr.lowercase().contains(typedFilter)
-                }
-            }
-
-            if (filteredEntries.isEmpty()) {
-                Toast.makeText(this, "لا توجد مقترحات مطابقة لجهات الاتصال", Toast.LENGTH_SHORT).show()
+            val allList = entries.entries.toList()
+            if (allList.isEmpty()) {
+                Toast.makeText(this, "لا توجد جهات اتصال متاحة", Toast.LENGTH_SHORT).show()
                 return@runWithDeviceContacts
             }
 
-            val labels = filteredEntries.map { it.key }.toTypedArray()
-            AlertDialog.Builder(this)
-                .setTitle("مقترح جهات الاتصال (${filteredEntries.size})")
-                .setItems(labels) { _, which ->
-                    val selectedValue = filteredEntries[which].value
-                    etSearch.setText(selectedValue)
-                    etSearch.setSelection(selectedValue.length)
-                    applyFilter()
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(32, 20, 32, 8)
+            }
+
+            val tvCount = TextView(this).apply {
+                text = "عدد النتائج: ${allList.size}"
+                setPadding(4, 0, 4, 8)
+            }
+
+            val etPopupSearch = EditText(this).apply {
+                hint = "اكتب الاسم أو الرقم للبحث..."
+                setText(etSearch.text.toString())
+                setSelection(text.length)
+            }
+
+            val lvResults = ListView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    650
+                )
+            }
+
+            var currentFiltered = allList
+            val listAdapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_list_item_1,
+                currentFiltered.map { it.key }.toMutableList()
+            )
+            lvResults.adapter = listAdapter
+
+            fun filterSuggestions(queryStr: String) {
+                val q = queryStr.trim().lowercase()
+                currentFiltered = if (q.isEmpty()) {
+                    allList
+                } else {
+                    allList.filter { (lbl, valStr) ->
+                        lbl.lowercase().contains(q) || valStr.lowercase().contains(q)
+                    }
                 }
+                tvCount.text = "عدد النتائج: ${currentFiltered.size}"
+                listAdapter.clear()
+                listAdapter.addAll(currentFiltered.map { it.key })
+                listAdapter.notifyDataSetChanged()
+            }
+
+            etPopupSearch.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    filterSuggestions(s?.toString().orEmpty())
+                }
+            })
+
+            box.addView(etPopupSearch)
+            box.addView(tvCount)
+            box.addView(lvResults)
+
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("مقترح بحث جهات الاتصال (${allList.size})")
+                .setView(box)
                 .setNeutralButton("مسح البحث") { _, _ ->
                     etSearch.setText("")
                     applyFilter()
                 }
                 .setNegativeButton("إغلاق", null)
-                .show()
-        }
-    }
+                .create()
 
-    private fun allKnownNamesList(): List<String> {
-        val names = linkedSetOf<String>()
-        allContacts.map { it.name.trim() }.filter { it.isNotEmpty() }.forEach { names.add(it) }
-        deviceContactsCache.map { it.name.trim() }.filter { it.isNotEmpty() }.forEach { names.add(it) }
-        textNotes.map { it.contactName.trim() }.filter { it.isNotEmpty() }.forEach { names.add(it) }
-        imageNotes.map { it.contactName.trim() }.filter { it.isNotEmpty() }.forEach { names.add(it) }
-        return names.toList().sorted()
+            lvResults.setOnItemClickListener { _, _, position, _ ->
+                if (position in currentFiltered.indices) {
+                    val selectedValue = currentFiltered[position].value
+                    etSearch.setText(selectedValue)
+                    etSearch.setSelection(selectedValue.length)
+                    applyFilter()
+                    dialog.dismiss()
+                }
+            }
+
+            filterSuggestions(typedFilter)
+            dialog.show()
+        }
     }
 
     private fun copyUriToNotesStorage(uri: Uri): String {
@@ -679,7 +753,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val etName = EditText(this).apply {
-            hint = "الاسم المطلوب (اختر أو اكتب)"
+            hint = "الاسم المطلوب (ابحث أو اكتب)"
             setText(initName)
         }
 
@@ -821,7 +895,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val etCustomName = EditText(this).apply {
-            hint = "الاسم المطلوب (اختر من جهات الاتصال أو اكتب)"
+            hint = "الاسم المطلوب (ابحث في جهات الاتصال أو اكتب)"
             setText(initName)
         }
 
@@ -2118,6 +2192,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         attachNameAndContactPicker(layout, etName, "", etPhone = etPhone)
+        layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, "عام")
         val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, currentDayArabic(), "مرة واحدة", "")
 
@@ -2180,6 +2255,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         attachNameAndContactPicker(layout, etName, contact.name, etPhone = etPhone)
+        layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, contact.category)
         val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, meta.day, meta.repeat, meta.scheduledTime)
 
