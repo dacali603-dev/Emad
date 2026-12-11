@@ -68,7 +68,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                 context,
                 (System.currentTimeMillis() % Int.MAX_VALUE).toInt(),
                 openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.IMMUTABLE
             )
 
             val notif = NotificationCompat.Builder(context, channelId)
@@ -302,6 +302,7 @@ class MainActivity : AppCompatActivity() {
             registerNetworkWatcher()
             applyThemeMode()
             checkDueSchedulesOnOpen()
+            ensureDeviceContactsLoadedIfPermitted()
         } catch (e: Exception) {
             Toast.makeText(this, "حدث خطأ أثناء التهيئة: ${e.message}", Toast.LENGTH_LONG).show()
         }
@@ -309,6 +310,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        ensureDeviceContactsLoadedIfPermitted()
         updateStats()
         refreshPendingButtonText()
         refreshNotesButtonText()
@@ -339,72 +341,196 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun openSearchSuggestionsDialog() {
+    private fun ensureDeviceContactsLoadedIfPermitted() {
         val hasPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.READ_CONTACTS
         ) == PackageManager.PERMISSION_GRANTED
-
-        if (!hasPerm) {
-            pendingContactDialogCallback = { openSearchSuggestionsDialog() }
-            requestContactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
-            return
-        }
-
-        if (deviceContactsCache.isEmpty()) {
+        if (hasPerm && deviceContactsCache.isEmpty()) {
             loadDeviceContacts()
         }
+    }
 
-        val typedFilter = etSearch.text.toString().trim().lowercase()
-        val entries = linkedMapOf<String, String>() // label -> search value
-
-        allContacts.forEach { c ->
-            val name = c.name.trim()
-            val phone = c.phone.trim()
-            if (name.isNotEmpty() || phone.isNotEmpty()) {
-                val label = if (phone.isNotEmpty()) "$name • $phone (التطبيق)" else "$name (التطبيق)"
-                val valToUse = if (name.isNotEmpty()) name else phone
-                entries[label] = valToUse
+    private fun runWithDeviceContacts(onReady: () -> Unit) {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            if (deviceContactsCache.isEmpty()) {
+                loadDeviceContacts()
             }
-        }
-
-        deviceContactsCache.forEach { dev ->
-            val name = dev.name.trim()
-            if (name.isNotEmpty()) {
-                val phonesText = dev.phones.joinToString(" / ")
-                val label = if (phonesText.isNotEmpty()) "$name • $phonesText (الهاتف)" else "$name (الهاتف)"
-                entries[label] = name
-            }
-        }
-
-        val filteredEntries = if (typedFilter.isEmpty()) {
-            entries.entries.toList()
+            onReady()
         } else {
-            entries.entries.filter { (lbl, valStr) ->
-                lbl.lowercase().contains(typedFilter) || valStr.lowercase().contains(typedFilter)
+            pendingContactDialogCallback = onReady
+            requestContactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+        }
+    }
+
+    private fun showContactPickerForName(
+        etNameTarget: EditText,
+        etPhoneTarget: EditText? = null
+    ) {
+        runWithDeviceContacts {
+            val candidates = mutableListOf<ScheduleContactCandidate>()
+
+            deviceContactsCache.forEach { dev ->
+                if (dev.name.isNotBlank()) {
+                    val label = if (dev.phones.isNotEmpty()) {
+                        "${dev.name} • ${dev.phones.joinToString(" / ")}"
+                    } else {
+                        dev.name
+                    }
+                    candidates.add(ScheduleContactCandidate(label, dev.name, dev.phones))
+                }
             }
+
+            allContacts.forEach { c ->
+                if (c.name.isNotBlank() && candidates.none { it.name.equals(c.name, ignoreCase = true) }) {
+                    val phones = if (c.phone.isNotBlank()) listOf(c.phone) else emptyList()
+                    val label = if (phones.isNotEmpty()) "${c.name} • ${phones.first()}" else c.name
+                    candidates.add(ScheduleContactCandidate(label, c.name, phones))
+                }
+            }
+
+            if (candidates.isEmpty()) {
+                Toast.makeText(this, "لا توجد جهات اتصال متاحة للاختيار", Toast.LENGTH_SHORT).show()
+                return@runWithDeviceContacts
+            }
+
+            val labels = candidates.map { it.displayLabel }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("اختر الاسم من جهات الاتصال (${candidates.size})")
+                .setItems(labels) { _, which ->
+                    val chosen = candidates[which]
+                    etNameTarget.setText(chosen.name)
+                    etNameTarget.setSelection(chosen.name.length)
+                    if (etPhoneTarget != null && chosen.phones.isNotEmpty()) {
+                        if (chosen.phones.size == 1) {
+                            etPhoneTarget.setText(chosen.phones.first())
+                        } else {
+                            showPhoneChooserDialog(chosen.name, chosen.phones) { p ->
+                                etPhoneTarget.setText(p)
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton("إلغاء", null)
+                .show()
+        }
+    }
+
+    private fun attachNameAndContactPicker(
+        parentLayout: LinearLayout,
+        etName: EditText,
+        initialName: String,
+        etPhone: EditText? = null
+    ) {
+        val names = allKnownNamesList()
+        if (names.isNotEmpty()) {
+            val spinnerItems = mutableListOf("اختر الاسم من القائمة...")
+            spinnerItems.addAll(names)
+            val spName = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, spinnerItems)
+                val matchIdx = spinnerItems.indexOfFirst { it.equals(initialName, ignoreCase = true) }
+                if (matchIdx > 0) setSelection(matchIdx)
+                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                        if (position > 0) {
+                            val selectedName = spinnerItems[position]
+                            etName.setText(selectedName)
+                            if (etPhone != null) {
+                                val matchedDev = deviceContactsCache.firstOrNull {
+                                    it.name.equals(selectedName, ignoreCase = true)
+                                }
+                                if (matchedDev != null && matchedDev.phones.isNotEmpty()) {
+                                    if (matchedDev.phones.size == 1) {
+                                        etPhone.setText(matchedDev.phones.first())
+                                    } else {
+                                        showPhoneChooserDialog(matchedDev.name, matchedDev.phones) { p ->
+                                            etPhone.setText(p)
+                                        }
+                                    }
+                                } else {
+                                    val matchedLocal = allContacts.firstOrNull {
+                                        it.name.equals(selectedName, ignoreCase = true)
+                                    }
+                                    if (matchedLocal != null && matchedLocal.phone.isNotBlank()) {
+                                        etPhone.setText(matchedLocal.phone)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    override fun onNothingSelected(parent: AdapterView<*>?) {}
+                }
+            }
+            parentLayout.addView(spName)
         }
 
-        if (filteredEntries.isEmpty()) {
-            Toast.makeText(this, "لا توجد مقترحات مطابقة لجهات الاتصال", Toast.LENGTH_SHORT).show()
-            return
+        val btnPickContactName = Button(this).apply {
+            text = "اختيار من جهات الاتصال"
+            setOnClickListener {
+                showContactPickerForName(etName, etPhone)
+            }
         }
+        parentLayout.addView(btnPickContactName)
+        parentLayout.addView(etName)
+    }
 
-        val labels = filteredEntries.map { it.key }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("مقترح جهات الاتصال (${filteredEntries.size})")
-            .setItems(labels) { _, which ->
-                val selectedValue = filteredEntries[which].value
-                etSearch.setText(selectedValue)
-                etSearch.setSelection(selectedValue.length)
-                applyFilter()
+    private fun openSearchSuggestionsDialog() {
+        runWithDeviceContacts {
+            val typedFilter = etSearch.text.toString().trim().lowercase()
+            val entries = linkedMapOf<String, String>()
+
+            allContacts.forEach { c ->
+                val name = c.name.trim()
+                val phone = c.phone.trim()
+                if (name.isNotEmpty() || phone.isNotEmpty()) {
+                    val label = if (phone.isNotEmpty()) "$name • $phone (التطبيق)" else "$name (التطبيق)"
+                    val valToUse = if (name.isNotEmpty()) name else phone
+                    entries[label] = valToUse
+                }
             }
-            .setNeutralButton("مسح البحث") { _, _ ->
-                etSearch.setText("")
-                applyFilter()
+
+            deviceContactsCache.forEach { dev ->
+                val name = dev.name.trim()
+                if (name.isNotEmpty()) {
+                    val phonesText = dev.phones.joinToString(" / ")
+                    val label = if (phonesText.isNotEmpty()) "$name • $phonesText (الهاتف)" else "$name (الهاتف)"
+                    entries[label] = name
+                }
             }
-            .setNegativeButton("إغلاق", null)
-            .show()
+
+            val filteredEntries = if (typedFilter.isEmpty()) {
+                entries.entries.toList()
+            } else {
+                entries.entries.filter { (lbl, valStr) ->
+                    lbl.lowercase().contains(typedFilter) || valStr.lowercase().contains(typedFilter)
+                }
+            }
+
+            if (filteredEntries.isEmpty()) {
+                Toast.makeText(this, "لا توجد مقترحات مطابقة لجهات الاتصال", Toast.LENGTH_SHORT).show()
+                return@runWithDeviceContacts
+            }
+
+            val labels = filteredEntries.map { it.key }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("مقترح جهات الاتصال (${filteredEntries.size})")
+                .setItems(labels) { _, which ->
+                    val selectedValue = filteredEntries[which].value
+                    etSearch.setText(selectedValue)
+                    etSearch.setSelection(selectedValue.length)
+                    applyFilter()
+                }
+                .setNeutralButton("مسح البحث") { _, _ ->
+                    etSearch.setText("")
+                    applyFilter()
+                }
+                .setNegativeButton("إغلاق", null)
+                .show()
+        }
     }
 
     private fun allKnownNamesList(): List<String> {
@@ -511,14 +637,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showNotesHubDialog(preselectedName: String = "") {
-        if (ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.READ_CONTACTS
-            ) == PackageManager.PERMISSION_GRANTED && deviceContactsCache.isEmpty()
-        ) {
-            loadDeviceContacts()
-        }
-
+        ensureDeviceContactsLoadedIfPermitted()
         val choices = arrayOf(
             "1. الملاحظات النصية (${textNotes.size})",
             "2. ملاحظات الصور — عرض الصورة واختيار الاسم (${imageNotes.size})"
@@ -551,44 +670,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddOrEditTextNoteDialog(existing: TextNoteItem?, defaultName: String = "") {
+        ensureDeviceContactsLoadedIfPermitted()
+        val initName = existing?.contactName ?: defaultName
+
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 24, 40, 12)
         }
 
-        val names = allKnownNamesList()
-        val spName = Spinner(this)
         val etName = EditText(this).apply {
-            hint = "أو اكتب الاسم المطلوب يدوياً"
-            setText(existing?.contactName ?: defaultName)
+            hint = "الاسم المطلوب (اختر أو اكتب)"
+            setText(initName)
         }
 
-        if (names.isNotEmpty()) {
-            val spinnerItems = mutableListOf("اختر الاسم من القائمة...")
-            spinnerItems.addAll(names)
-            spName.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, spinnerItems)
-            val currentVal = existing?.contactName ?: defaultName
-            val matchIdx = spinnerItems.indexOfFirst { it.equals(currentVal, ignoreCase = true) }
-            if (matchIdx > 0) spName.setSelection(matchIdx)
-
-            spName.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    if (position > 0) {
-                        etName.setText(spinnerItems[position])
-                    }
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
-            }
-            layout.addView(spName)
-        }
+        attachNameAndContactPicker(layout, etName, initName, etPhone = null)
 
         val etText = EditText(this).apply {
             hint = "اكتب الملاحظة النصية هنا..."
             minLines = 3
             setText(existing?.noteText.orEmpty())
         }
-
-        layout.addView(etName)
         layout.addView(etText)
 
         AlertDialog.Builder(this)
@@ -673,12 +774,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddOrEditImageNoteDialog(existing: ImageNoteItem?, defaultName: String = "") {
+        ensureDeviceContactsLoadedIfPermitted()
         draftImageNotePath = existing?.imagePath.orEmpty()
         draftImageNoteUri = if (draftImageNotePath.isNotBlank() && File(draftImageNotePath).exists()) {
             Uri.fromFile(File(draftImageNotePath))
         } else {
             null
         }
+
+        val initName = existing?.contactName ?: defaultName
 
         val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
@@ -716,29 +820,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 8, 0, 4)
         }
 
-        val names = allKnownNamesList()
-        val spName = Spinner(this)
         val etCustomName = EditText(this).apply {
-            hint = "أو اكتب الاسم المطلوب يدوياً"
-            setText(existing?.contactName ?: defaultName)
-        }
-
-        if (names.isNotEmpty()) {
-            val spinnerChoices = mutableListOf("اختر الاسم المطلوب...")
-            spinnerChoices.addAll(names)
-            spName.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, spinnerChoices)
-            val initName = existing?.contactName ?: defaultName
-            val matchIdx = spinnerChoices.indexOfFirst { it.equals(initName, ignoreCase = true) }
-            if (matchIdx > 0) spName.setSelection(matchIdx)
-
-            spName.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    if (position > 0) {
-                        etCustomName.setText(spinnerChoices[position])
-                    }
-                }
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
-            }
+            hint = "الاسم المطلوب (اختر من جهات الاتصال أو اكتب)"
+            setText(initName)
         }
 
         val etCaption = EditText(this).apply {
@@ -750,8 +834,7 @@ class MainActivity : AppCompatActivity() {
         layout.addView(tvStatus)
         layout.addView(ivPhoto)
         layout.addView(tvChooseNameLabel)
-        if (names.isNotEmpty()) layout.addView(spName)
-        layout.addView(etCustomName)
+        attachNameAndContactPicker(layout, etCustomName, initName, etPhone = null)
         layout.addView(etCaption)
         scroll.addView(layout)
 
@@ -1531,13 +1614,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddScheduleDialog() {
-        val hasContactsPerm = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.READ_CONTACTS
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasContactsPerm && deviceContactsCache.isEmpty()) {
-            loadDeviceContacts()
-        }
+        ensureDeviceContactsLoadedIfPermitted()
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1555,45 +1632,7 @@ class MainActivity : AppCompatActivity() {
             setText(etMessage.text.toString())
         }
 
-        val candidates = mutableListOf<ScheduleContactCandidate>()
-        allContacts.groupBy { it.name.trim() }
-            .filter { it.key.isNotEmpty() }
-            .forEach { (name, list) ->
-                val phones = list.map { it.phone }.distinct()
-                val label = if (phones.size > 1) "$name (${phones.size} أرقام)" else name
-                candidates.add(ScheduleContactCandidate(label, name, phones))
-            }
-        deviceContactsCache.forEach { dev ->
-            if (candidates.none { it.name.equals(dev.name, ignoreCase = true) }) {
-                val label = if (dev.phones.size > 1) "${dev.name} (${dev.phones.size} أرقام)" else dev.name
-                candidates.add(ScheduleContactCandidate(label, dev.name, dev.phones))
-            }
-        }
-
-        if (candidates.isNotEmpty()) {
-            val spinnerLabels = mutableListOf("اختر من جهات الاتصال...")
-            spinnerLabels.addAll(candidates.map { it.displayLabel })
-            val spPick = Spinner(this).apply {
-                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, spinnerLabels)
-                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                        if (position > 0) {
-                            val chosen = candidates[position - 1]
-                            etName.setText(chosen.name)
-                            if (chosen.phones.size == 1) {
-                                etPhone.setText(chosen.phones.first())
-                            } else if (chosen.phones.size > 1) {
-                                showPhoneChooserDialog(chosen.name, chosen.phones) { p ->
-                                    etPhone.setText(p)
-                                }
-                            }
-                        }
-                    }
-                    override fun onNothingSelected(parent: AdapterView<*>?) {}
-                }
-            }
-            layout.addView(spPick)
-        }
+        attachNameAndContactPicker(layout, etName, "", etPhone = etPhone)
 
         val spDay = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
@@ -1626,7 +1665,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        layout.addView(etName)
         layout.addView(etPhone)
         layout.addView(etMsg)
         layout.addView(TextView(this).apply { text = "اليوم:" })
@@ -1671,6 +1709,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showEditScheduleDialog(item: ScheduledMessageItem, index: Int) {
+        ensureDeviceContactsLoadedIfPermitted()
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 24, 40, 12)
@@ -1689,6 +1728,8 @@ class MainActivity : AppCompatActivity() {
             setText(item.messageText)
             minLines = 2
         }
+
+        attachNameAndContactPicker(layout, etName, item.contactName, etPhone = etPhone)
 
         val spDay = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
@@ -1722,7 +1763,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        layout.addView(etName)
         layout.addView(etPhone)
         layout.addView(TextView(this).apply { text = "محتوى الرسالة:" })
         layout.addView(etMsg)
@@ -1906,19 +1946,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openAddContactWithDeviceSuggestions() {
-        val hasPermission = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.READ_CONTACTS
-        ) == PackageManager.PERMISSION_GRANTED
-
-        if (hasPermission) {
-            if (deviceContactsCache.isEmpty()) {
-                loadDeviceContacts()
-            }
+        runWithDeviceContacts {
             showAddContactDialog()
-        } else {
-            pendingContactDialogCallback = { showAddContactDialog() }
-            requestContactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
         }
     }
 
@@ -2088,36 +2117,7 @@ class MainActivity : AppCompatActivity() {
             setText("عام")
         }
 
-        if (deviceContactsCache.isNotEmpty()) {
-            val spinnerChoices = mutableListOf("اختر من جهات اتصال الهاتف...")
-            spinnerChoices.addAll(
-                deviceContactsCache.map { entry ->
-                    if (entry.phones.size > 1) "${entry.name} (${entry.phones.size} أرقام)" else entry.name
-                }
-            )
-            val spDev = Spinner(this).apply {
-                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, spinnerChoices)
-                onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                        if (position > 0) {
-                            val matched = deviceContactsCache[position - 1]
-                            etName.setText(matched.name)
-                            if (matched.phones.size == 1) {
-                                etPhone.setText(matched.phones.first())
-                            } else if (matched.phones.size > 1) {
-                                showPhoneChooserDialog(matched.name, matched.phones) { chosenPhone ->
-                                    etPhone.setText(chosenPhone)
-                                }
-                            }
-                        }
-                    }
-                    override fun onNothingSelected(parent: AdapterView<*>?) {}
-                }
-            }
-            layout.addView(spDev)
-        }
-
-        layout.addView(etName)
+        attachNameAndContactPicker(layout, etName, "", etPhone = etPhone)
         layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, "عام")
         val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, currentDayArabic(), "مرة واحدة", "")
@@ -2160,6 +2160,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showEditContactDialog(contact: ContactItem) {
+        ensureDeviceContactsLoadedIfPermitted()
         val meta = getMetaFor(contact.id)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2179,7 +2180,7 @@ class MainActivity : AppCompatActivity() {
             setText(contact.category)
         }
 
-        layout.addView(etName)
+        attachNameAndContactPicker(layout, etName, contact.name, etPhone = etPhone)
         layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, contact.category)
         val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, meta.day, meta.repeat, meta.scheduledTime)
