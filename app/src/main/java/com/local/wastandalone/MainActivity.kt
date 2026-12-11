@@ -157,6 +157,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rvContacts: RecyclerView
     private lateinit var tvStats: TextView
 
+    private var btnSearchSuggest: Button? = null
     private var spDayFilter: Spinner? = null
     private var btnDarkMode: Button? = null
     private var btnSchedule: Button? = null
@@ -187,7 +188,6 @@ class MainActivity : AppCompatActivity() {
     private var netPromptShown = false
     private var isRefreshingCategories = false
 
-    // مسودة ملاحظة الصورة المستقلة
     private var draftImageNotePath: String = ""
     private var draftImageNoteUri: Uri? = null
     private var draftImageNotePreview: ImageView? = null
@@ -337,6 +337,74 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         super.onDestroy()
+    }
+
+    private fun openSearchSuggestionsDialog() {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasPerm) {
+            pendingContactDialogCallback = { openSearchSuggestionsDialog() }
+            requestContactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+            return
+        }
+
+        if (deviceContactsCache.isEmpty()) {
+            loadDeviceContacts()
+        }
+
+        val typedFilter = etSearch.text.toString().trim().lowercase()
+        val entries = linkedMapOf<String, String>() // label -> search value
+
+        allContacts.forEach { c ->
+            val name = c.name.trim()
+            val phone = c.phone.trim()
+            if (name.isNotEmpty() || phone.isNotEmpty()) {
+                val label = if (phone.isNotEmpty()) "$name • $phone (التطبيق)" else "$name (التطبيق)"
+                val valToUse = if (name.isNotEmpty()) name else phone
+                entries[label] = valToUse
+            }
+        }
+
+        deviceContactsCache.forEach { dev ->
+            val name = dev.name.trim()
+            if (name.isNotEmpty()) {
+                val phonesText = dev.phones.joinToString(" / ")
+                val label = if (phonesText.isNotEmpty()) "$name • $phonesText (الهاتف)" else "$name (الهاتف)"
+                entries[label] = name
+            }
+        }
+
+        val filteredEntries = if (typedFilter.isEmpty()) {
+            entries.entries.toList()
+        } else {
+            entries.entries.filter { (lbl, valStr) ->
+                lbl.lowercase().contains(typedFilter) || valStr.lowercase().contains(typedFilter)
+            }
+        }
+
+        if (filteredEntries.isEmpty()) {
+            Toast.makeText(this, "لا توجد مقترحات مطابقة لجهات الاتصال", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val labels = filteredEntries.map { it.key }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("مقترح جهات الاتصال (${filteredEntries.size})")
+            .setItems(labels) { _, which ->
+                val selectedValue = filteredEntries[which].value
+                etSearch.setText(selectedValue)
+                etSearch.setSelection(selectedValue.length)
+                applyFilter()
+            }
+            .setNeutralButton("مسح البحث") { _, _ ->
+                etSearch.setText("")
+                applyFilter()
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
     }
 
     private fun allKnownNamesList(): List<String> {
@@ -1197,6 +1265,17 @@ class MainActivity : AppCompatActivity() {
         btnBackup = findViewById(R.id.btnBackup)
         rvContacts = findViewById(R.id.rvContacts)
         tvStats = findViewById(R.id.tvStats)
+
+        (etSearch.parent as? ViewGroup)?.let { searchParent ->
+            val suggestBtn = Button(this).apply {
+                text = "مقترحات"
+                setOnClickListener {
+                    openSearchSuggestionsDialog()
+                }
+            }
+            searchParent.addView(suggestBtn)
+            btnSearchSuggest = suggestBtn
+        }
 
         (spCategory.parent as? ViewGroup)?.let { catParent ->
             val daySpinner = Spinner(this).apply {
