@@ -11,6 +11,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -107,6 +111,14 @@ class MainActivity : AppCompatActivity() {
         val phones: List<String>
     )
 
+    private data class PendingOfflineItem(
+        val id: String,
+        val contactName: String,
+        val phone: String,
+        val messageText: String,
+        val createdAt: String
+    )
+
     private lateinit var rootLayout: ViewGroup
     private lateinit var etSearch: EditText
     private lateinit var spCategory: Spinner
@@ -127,12 +139,14 @@ class MainActivity : AppCompatActivity() {
     private var spDayFilter: Spinner? = null
     private var btnDarkMode: Button? = null
     private var btnSchedule: Button? = null
+    private var btnPendingNet: Button? = null
     private var isDarkMode: Boolean = false
 
     private val allContacts = mutableListOf<ContactItem>()
     private val filteredContacts = mutableListOf<ContactItem>()
     private val deviceContactsCache = mutableListOf<DeviceContactEntry>()
     private val messageSchedules = mutableListOf<ScheduledMessageItem>()
+    private val pendingOfflineQueue = mutableListOf<PendingOfflineItem>()
     private var selectedImageUri: Uri? = null
     private lateinit var adapter: ContactAdapter
 
@@ -144,6 +158,9 @@ class MainActivity : AppCompatActivity() {
     private val batchHandler = Handler(Looper.getMainLooper())
 
     private var pendingContactDialogCallback: (() -> Unit)? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var netPromptShown = false
 
     private val daysList = listOf(
         "الكل", "السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"
@@ -218,9 +235,11 @@ class MainActivity : AppCompatActivity() {
         isDarkMode = loadDarkModePref()
         loadScheduleMeta()
         loadMessageSchedules()
+        loadPendingOfflineQueue()
         bindViews()
         setupData()
         setupListeners()
+        registerNetworkWatcher()
         applyThemeMode()
         checkDueSchedulesOnOpen()
     }
@@ -228,6 +247,10 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateStats()
+        refreshPendingButtonText()
+        if (isInternetConnected() && pendingOfflineQueue.isNotEmpty() && !netPromptShown) {
+            promptSendPendingOffline()
+        }
         if (isBatchRunning && batchIndex < batchQueue.size) {
             batchHandler.removeCallbacksAndMessages(null)
             batchHandler.postDelayed({
@@ -245,7 +268,180 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         batchHandler.removeCallbacksAndMessages(null)
+        try {
+            networkCallback?.let { connectivityManager?.unregisterNetworkCallback(it) }
+        } catch (_: Exception) {
+        }
         super.onDestroy()
+    }
+
+    private fun isInternetConnected(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } else {
+            @Suppress("DEPRECATION")
+            val info = cm.activeNetworkInfo
+            @Suppress("DEPRECATION")
+            info != null && info.isConnected
+        }
+    }
+
+    private fun registerNetworkWatcher() {
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    runOnUiThread {
+                        updateStats()
+                        refreshPendingButtonText()
+                        if (pendingOfflineQueue.isNotEmpty() && !netPromptShown) {
+                            promptSendPendingOffline()
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    runOnUiThread {
+                        netPromptShown = false
+                        updateStats()
+                    }
+                }
+            }
+            networkCallback = cb
+            try {
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                connectivityManager?.registerNetworkCallback(req, cb)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun loadPendingOfflineQueue() {
+        pendingOfflineQueue.clear()
+        val prefs = getSharedPreferences("wa_pending_offline", Context.MODE_PRIVATE)
+        val raw = prefs.getString("queue_json", "[]") ?: "[]"
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                pendingOfflineQueue.add(
+                    PendingOfflineItem(
+                        id = obj.optString("id"),
+                        contactName = obj.optString("contactName"),
+                        phone = obj.optString("phone"),
+                        messageText = obj.optString("messageText"),
+                        createdAt = obj.optString("createdAt")
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun savePendingOfflineQueue() {
+        val arr = JSONArray()
+        pendingOfflineQueue.forEach { p ->
+            val obj = JSONObject().apply {
+                put("id", p.id)
+                put("contactName", p.contactName)
+                put("phone", p.phone)
+                put("messageText", p.messageText)
+                put("createdAt", p.createdAt)
+            }
+            arr.put(obj)
+        }
+        val prefs = getSharedPreferences("wa_pending_offline", Context.MODE_PRIVATE)
+        prefs.edit().putString("queue_json", arr.toString()).apply()
+        refreshPendingButtonText()
+    }
+
+    private fun enqueuePendingOffline(contact: ContactItem, msg: String) {
+        if (pendingOfflineQueue.none { it.phone == contact.phone && it.messageText == msg }) {
+            pendingOfflineQueue.add(
+                PendingOfflineItem(
+                    id = System.currentTimeMillis().toString(),
+                    contactName = contact.name,
+                    phone = contact.phone,
+                    messageText = msg,
+                    createdAt = "${currentDayArabic()} • ${currentTimeString()}"
+                )
+            )
+            savePendingOfflineQueue()
+        }
+    }
+
+    private fun refreshPendingButtonText() {
+        btnPendingNet?.text = "بانتظار النت (${pendingOfflineQueue.size})"
+    }
+
+    private fun promptSendPendingOffline() {
+        if (pendingOfflineQueue.isEmpty() || !isInternetConnected()) return
+        netPromptShown = true
+        val count = pendingOfflineQueue.size
+        AlertDialog.Builder(this)
+            .setTitle("عاد الاتصال بالإنترنت")
+            .setMessage("لديك $count رسالة/جهة مسجلة أثناء انقطاع النت. هل تريد مراجعتها أو إرسالها الآن؟")
+            .setPositiveButton("إرسال الآن") { _, _ ->
+                netPromptShown = false
+                sendPendingOfflineQueue()
+            }
+            .setNegativeButton("لاحقاً") { _, _ ->
+                netPromptShown = false
+            }
+            .show()
+    }
+
+    private fun sendPendingOfflineQueue() {
+        if (pendingOfflineQueue.isEmpty()) {
+            Toast.makeText(this, "لا توجد رسائل معلّقة", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val items = pendingOfflineQueue.map { p ->
+            ContactItem(
+                id = p.id,
+                name = p.contactName,
+                phone = p.phone,
+                category = "معلّق"
+            )
+        }
+        pendingOfflineQueue.clear()
+        savePendingOfflineQueue()
+
+        batchQueue.clear()
+        batchQueue.addAll(items)
+        batchIndex = 0
+        isBatchRunning = true
+        sendNextInBatch()
+    }
+
+    private fun showPendingOfflineDialog() {
+        if (pendingOfflineQueue.isEmpty()) {
+            Toast.makeText(this, "لا توجد رسائل معلّقة بانتظار الإنترنت", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = pendingOfflineQueue.map { p ->
+            "${p.contactName} (${p.createdAt})"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("محفوظة بانتظار الإنترنت (${pendingOfflineQueue.size})")
+            .setItems(labels) { _, which ->
+                val p = pendingOfflineQueue[which]
+                pendingOfflineQueue.removeAt(which)
+                savePendingOfflineQueue()
+                val c = ContactItem(id = p.id, name = p.contactName, phone = p.phone, category = "معلّق")
+                sendSingleContact(c)
+            }
+            .setPositiveButton("إرسال الكل الآن") { _, _ ->
+                sendPendingOfflineQueue()
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
     }
 
     private fun currentTimeString(): String {
@@ -461,6 +657,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         (btnBackup.parent as? ViewGroup)?.let { parent ->
+            val pendingBtn = Button(this).apply {
+                text = "بانتظار النت (${pendingOfflineQueue.size})"
+                setOnClickListener {
+                    showPendingOfflineDialog()
+                }
+            }
             val schedBtn = Button(this).apply {
                 text = "الجدول (${messageSchedules.count { it.isActive }})"
                 setOnClickListener {
@@ -475,8 +677,10 @@ class MainActivity : AppCompatActivity() {
                     applyThemeMode()
                 }
             }
+            parent.addView(pendingBtn)
             parent.addView(schedBtn)
             parent.addView(darkBtn)
+            btnPendingNet = pendingBtn
             btnSchedule = schedBtn
             btnDarkMode = darkBtn
         }
@@ -499,6 +703,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyThemeMode() {
         btnDarkMode?.text = if (isDarkMode) "الوضع النهاري" else "الوضع الليلي"
         refreshScheduleButtonText()
+        refreshPendingButtonText()
         val bgMain = if (isDarkMode) Color.parseColor("#121212") else Color.parseColor("#FFFFFF")
         val surfaceBg = if (isDarkMode) Color.parseColor("#1E1E1E") else Color.parseColor("#F5F5F5")
         val textPrimary = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
@@ -565,6 +770,7 @@ class MainActivity : AppCompatActivity() {
         refreshCategories()
         applyFilter()
         refreshScheduleButtonText()
+        refreshPendingButtonText()
     }
 
     private fun setupListeners() {
@@ -914,13 +1120,19 @@ class MainActivity : AppCompatActivity() {
         }
         saveScheduleMeta(contact.id, meta)
 
+        val hasImage = selectedImageUri != null
+        val textToSend = if (hasImage) "" else etMessage.text.toString()
+
+        // نفتح واتساب مباشرة حتى لو كان الإنترنت غير متصل لتكون الرسالة/الصورة جاهزة في حساب الشخص،
+        // مع تسجيل مرجع في "بانتظار النت" لعدم النسيان عند عودة الاتصال.
+        if (!isInternetConnected()) {
+            enqueuePendingOffline(contact, textToSend)
+        }
+
         contact.isSent = true
         LocalStorageHelper.saveContacts(this, allContacts)
         adapter.notifyDataSetChanged()
         updateStats()
-
-        val hasImage = selectedImageUri != null
-        val textToSend = if (hasImage) "" else etMessage.text.toString()
 
         if (hasImage) {
             try {
@@ -1341,8 +1553,9 @@ class MainActivity : AppCompatActivity() {
         val selectedCount = filteredContacts.count { it.isSelected }
         val sentCount = filteredContacts.count { it.isSent }
         val activeSched = messageSchedules.count { it.isActive }
+        val netStatus = if (isInternetConnected()) "متصل" else "بلا نت"
         val nowLabel = "${currentDayArabic()} • ${currentTimeString()}"
-        tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount | مجدول: $activeSched | $nowLabel"
+        tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount | مجدول: $activeSched | معلّق: ${pendingOfflineQueue.size} | $netStatus • $nowLabel"
     }
 
     private fun showBackupMenu() {
