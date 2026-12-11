@@ -43,39 +43,42 @@ import java.util.Locale
 
 class ScheduleAlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val title = intent.getStringExtra("extra_title") ?: "موعد إرسال رسالة واتساب"
-        val body = intent.getStringExtra("extra_body") ?: "حان وقت الرسالة المجدولة"
-        val channelId = "wa_schedule_channel"
+        try {
+            val title = intent.getStringExtra("extra_title") ?: "موعد إرسال رسالة واتساب"
+            val body = intent.getStringExtra("extra_body") ?: "حان وقت الرسالة المجدولة"
+            val channelId = "wa_schedule_channel"
 
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(
-                channelId,
-                "جدولة رسائل واتساب",
-                NotificationManager.IMPORTANCE_HIGH
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    channelId,
+                    "جدولة رسائل واتساب",
+                    NotificationManager.IMPORTANCE_HIGH
+                )
+                nm.createNotificationChannel(ch)
+            }
+
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                (System.currentTimeMillis() % Int.MAX_VALUE).toInt(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            nm.createNotificationChannel(ch)
+
+            val notif = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+
+            nm.notify((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), notif)
+        } catch (_: Exception) {
         }
-
-        val openIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pi = PendingIntent.getActivity(
-            context,
-            (System.currentTimeMillis() % Int.MAX_VALUE).toInt(),
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val notif = NotificationCompat.Builder(context, channelId)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
-            .setContentTitle(title)
-            .setContentText(body)
-            .setAutoCancel(true)
-            .setContentIntent(pi)
-            .build()
-
-        nm.notify((System.currentTimeMillis() % Int.MAX_VALUE).toInt(), notif)
     }
 }
 
@@ -161,6 +164,7 @@ class MainActivity : AppCompatActivity() {
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var netPromptShown = false
+    private var isRefreshingCategories = false
 
     private val daysList = listOf(
         "الكل", "السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"
@@ -184,7 +188,7 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Exception) {
             }
             selectedImageUri = uri
-            ivPreview.setImageURI(uri)
+            safeSetImageUri(ivPreview, uri)
             ivPreview.visibility = View.VISIBLE
             btnClearImage.visibility = View.VISIBLE
             tvImageName.text = "صورة مرفقة (إرسال الصورة فقط بدون أي بيان أو نص)"
@@ -248,13 +252,13 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         updateStats()
         refreshPendingButtonText()
-        if (isInternetConnected() && pendingOfflineQueue.isNotEmpty() && !netPromptShown) {
+        if (isInternetConnected() && pendingOfflineQueue.isNotEmpty() && !netPromptShown && !isFinishing) {
             promptSendPendingOffline()
         }
         if (isBatchRunning && batchIndex < batchQueue.size) {
             batchHandler.removeCallbacksAndMessages(null)
             batchHandler.postDelayed({
-                if (isBatchRunning && batchIndex < batchQueue.size) {
+                if (isBatchRunning && batchIndex < batchQueue.size && !isFinishing) {
                     sendNextInBatch()
                 } else {
                     stopBatchSending()
@@ -275,49 +279,63 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    private fun safeSetImageUri(imageView: ImageView, uri: Uri) {
+        try {
+            imageView.setImageURI(uri)
+        } catch (_: Exception) {
+            imageView.visibility = View.GONE
+        }
+    }
+
     private fun isInternetConnected(): Boolean {
-        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val net = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        } else {
-            @Suppress("DEPRECATION")
-            val info = cm.activeNetworkInfo
-            @Suppress("DEPRECATION")
-            info != null && info.isConnected
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val net = cm.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(net) ?: return false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            } else {
+                @Suppress("DEPRECATION")
+                val info = cm.activeNetworkInfo
+                @Suppress("DEPRECATION")
+                info != null && info.isConnected
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 
     private fun registerNetworkWatcher() {
-        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            val cb = object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    runOnUiThread {
-                        updateStats()
-                        refreshPendingButtonText()
-                        if (pendingOfflineQueue.isNotEmpty() && !netPromptShown) {
-                            promptSendPendingOffline()
+        try {
+            connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            updateStats()
+                            refreshPendingButtonText()
+                            if (pendingOfflineQueue.isNotEmpty() && !netPromptShown && hasWindowFocus()) {
+                                promptSendPendingOffline()
+                            }
+                        }
+                    }
+
+                    override fun onLost(network: Network) {
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            netPromptShown = false
+                            updateStats()
                         }
                     }
                 }
-
-                override fun onLost(network: Network) {
-                    runOnUiThread {
-                        netPromptShown = false
-                        updateStats()
-                    }
-                }
-            }
-            networkCallback = cb
-            try {
+                networkCallback = cb
                 val req = NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .build()
                 connectivityManager?.registerNetworkCallback(req, cb)
-            } catch (_: Exception) {
             }
+        } catch (_: Exception) {
         }
     }
 
@@ -380,20 +398,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun promptSendPendingOffline() {
-        if (pendingOfflineQueue.isEmpty() || !isInternetConnected()) return
+        if (pendingOfflineQueue.isEmpty() || !isInternetConnected() || isFinishing || isDestroyed) return
         netPromptShown = true
         val count = pendingOfflineQueue.size
-        AlertDialog.Builder(this)
-            .setTitle("عاد الاتصال بالإنترنت")
-            .setMessage("لديك $count رسالة/جهة مسجلة أثناء انقطاع النت. هل تريد مراجعتها أو إرسالها الآن؟")
-            .setPositiveButton("إرسال الآن") { _, _ ->
-                netPromptShown = false
-                sendPendingOfflineQueue()
-            }
-            .setNegativeButton("لاحقاً") { _, _ ->
-                netPromptShown = false
-            }
-            .show()
+        try {
+            AlertDialog.Builder(this)
+                .setTitle("عاد الاتصال بالإنترنت")
+                .setMessage("لديك $count رسالة/جهة مسجلة أثناء انقطاع النت. هل تريد مراجعتها أو إرسالها الآن؟")
+                .setPositiveButton("إرسال الآن") { _, _ ->
+                    netPromptShown = false
+                    sendPendingOfflineQueue()
+                }
+                .setNegativeButton("لاحقاً") { _, _ ->
+                    netPromptShown = false
+                }
+                .show()
+        } catch (_: Exception) {
+            netPromptShown = false
+        }
     }
 
     private fun sendPendingOfflineQueue() {
@@ -593,7 +615,7 @@ class MainActivity : AppCompatActivity() {
             dayMatches && schedMinutes <= nowMinutes
         }
 
-        if (dueItems.isNotEmpty()) {
+        if (dueItems.isNotEmpty() && !isFinishing) {
             val firstDue = dueItems.first()
             AlertDialog.Builder(this)
                 .setTitle("رسالة مجدولة مستحقة")
@@ -792,7 +814,7 @@ class MainActivity : AppCompatActivity() {
 
         spCategory.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                applyFilter()
+                if (!isRefreshingCategories) applyFilter()
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -1123,8 +1145,6 @@ class MainActivity : AppCompatActivity() {
         val hasImage = selectedImageUri != null
         val textToSend = if (hasImage) "" else etMessage.text.toString()
 
-        // نفتح واتساب مباشرة حتى لو كان الإنترنت غير متصل لتكون الرسالة/الصورة جاهزة في حساب الشخص،
-        // مع تسجيل مرجع في "بانتظار النت" لعدم النسيان عند عودة الاتصال.
         if (!isInternetConnected()) {
             enqueuePendingOffline(contact, textToSend)
         }
@@ -1134,7 +1154,7 @@ class MainActivity : AppCompatActivity() {
         adapter.notifyDataSetChanged()
         updateStats()
 
-        if (hasImage) {
+        if (hasImage && selectedImageUri != null) {
             try {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "image/*"
@@ -1152,14 +1172,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        WhatsAppShareHelper.sendToContact(
-            context = this,
-            contact = contact,
-            countryCode = etCountryCode.text.toString().ifBlank { "967" },
-            messageTemplate = textToSend,
-            imageUri = selectedImageUri,
-            useBusinessApp = cbBusiness.isChecked
-        )
+        try {
+            WhatsAppShareHelper.sendToContact(
+                context = this,
+                contact = contact,
+                countryCode = etCountryCode.text.toString().ifBlank { "967" },
+                messageTemplate = textToSend,
+                imageUri = selectedImageUri,
+                useBusinessApp = cbBusiness.isChecked
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, "تعذر فتح واتساب لهذا الرقم", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun openAddContactWithDeviceSuggestions() {
@@ -1196,12 +1220,14 @@ class MainActivity : AppCompatActivity() {
             )?.use { cursor ->
                 val nameIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
                 val phoneIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                while (cursor.moveToNext()) {
-                    val name = cursor.getString(nameIdx)?.trim().orEmpty()
-                    val rawPhone = cursor.getString(phoneIdx)?.trim().orEmpty()
-                    if (name.isNotEmpty() && rawPhone.isNotEmpty()) {
-                        val set = grouped.getOrPut(name) { linkedSetOf() }
-                        set.add(rawPhone)
+                if (nameIdx >= 0 && phoneIdx >= 0) {
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(nameIdx)?.trim().orEmpty()
+                        val rawPhone = cursor.getString(phoneIdx)?.trim().orEmpty()
+                        if (name.isNotEmpty() && rawPhone.isNotEmpty()) {
+                            val set = grouped.getOrPut(name) { linkedSetOf() }
+                            set.add(rawPhone)
+                        }
                     }
                 }
             }
@@ -1498,6 +1524,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshCategories() {
+        isRefreshingCategories = true
         val previousSelection = spCategory.selectedItem?.toString() ?: "الكل"
         val cats = mutableListOf("الكل")
         cats.addAll(
@@ -1513,6 +1540,7 @@ class MainActivity : AppCompatActivity() {
         if (restoredIndex >= 0) {
             spCategory.setSelection(restoredIndex)
         }
+        isRefreshingCategories = false
     }
 
     private fun matchesSelectedDayFilter(contact: ContactItem): Boolean {
@@ -1622,9 +1650,10 @@ class MainActivity : AppCompatActivity() {
                 updateStats()
             }
 
-            if (selectedImageUri != null) {
+            val imgUri = selectedImageUri
+            if (imgUri != null) {
                 holder.ivThumb.visibility = View.VISIBLE
-                holder.ivThumb.setImageURI(selectedImageUri)
+                safeSetImageUri(holder.ivThumb, imgUri)
             } else {
                 holder.ivThumb.visibility = View.GONE
             }
