@@ -135,7 +135,7 @@ class MainActivity : AppCompatActivity() {
     )
 
     private lateinit var rootLayout: ViewGroup
-    private lateinit var etSearch: EditText
+    private lateinit var etSearch: AutoCompleteTextView
     private lateinit var spCategory: Spinner
     private lateinit var etCountryCode: EditText
     private lateinit var etMessage: EditText
@@ -180,7 +180,6 @@ class MainActivity : AppCompatActivity() {
     private var netPromptShown = false
     private var isRefreshingCategories = false
 
-    // متغيرات خاصة بإضافة/تعديل ملاحظة صورة
     private var draftNoteImagePath: String = ""
     private var draftNoteImagePreview: ImageView? = null
     private var draftNoteImageStatus: TextView? = null
@@ -255,6 +254,7 @@ class MainActivity : AppCompatActivity() {
                     allContacts.addAll(imported)
                     LocalStorageHelper.saveContacts(this, allContacts)
                     refreshCategories()
+                    refreshSearchSuggestions()
                     applyFilter()
                     Toast.makeText(this, "تم استيراد ${imported.size} جهة اتصال", Toast.LENGTH_SHORT).show()
                 }
@@ -269,6 +269,7 @@ class MainActivity : AppCompatActivity() {
     ) { granted: Boolean ->
         if (granted) {
             loadDeviceContacts()
+            refreshSearchSuggestions()
             pendingContactDialogCallback?.invoke()
         } else {
             Toast.makeText(this, "يمكنك الإدخال يدوياً أو السماح بالوصول لجهات الاتصال", Toast.LENGTH_SHORT).show()
@@ -296,6 +297,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.READ_CONTACTS
+            ) == PackageManager.PERMISSION_GRANTED && deviceContactsCache.isEmpty()
+        ) {
+            loadDeviceContacts()
+            refreshSearchSuggestions()
+        }
         updateStats()
         refreshPendingButtonText()
         refreshNotesButtonText()
@@ -324,6 +333,54 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         super.onDestroy()
+    }
+
+    private fun refreshSearchSuggestions() {
+        val suggestions = linkedSetOf<String>()
+
+        allContacts.forEach { c ->
+            val cleanName = c.name.trim()
+            if (cleanName.isNotEmpty()) {
+                suggestions.add(cleanName)
+                if (c.phone.isNotBlank()) {
+                    suggestions.add("$cleanName • ${c.phone}")
+                }
+            }
+            if (c.phone.isNotBlank()) {
+                suggestions.add(c.phone.trim())
+            }
+        }
+
+        deviceContactsCache.forEach { dev ->
+            val cleanName = dev.name.trim()
+            if (cleanName.isNotEmpty()) {
+                suggestions.add(cleanName)
+                dev.phones.forEach { p ->
+                    val cleanPhone = p.trim()
+                    if (cleanPhone.isNotEmpty()) {
+                        suggestions.add("$cleanName • $cleanPhone")
+                        suggestions.add(cleanPhone)
+                    }
+                }
+            }
+        }
+
+        val searchAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_dropdown_item_1line,
+            suggestions.toList()
+        )
+        etSearch.setAdapter(searchAdapter)
+        etSearch.threshold = 1
+    }
+
+    private fun extractSearchToken(rawSelection: String): String {
+        val bulletIdx = rawSelection.indexOf(" • ")
+        return if (bulletIdx > 0) {
+            rawSelection.substring(0, bulletIdx).trim()
+        } else {
+            rawSelection.trim()
+        }
     }
 
     private fun copyUriToNotesStorage(uri: Uri): String {
@@ -1177,6 +1234,14 @@ class MainActivity : AppCompatActivity() {
         allContacts.clear()
         allContacts.addAll(LocalStorageHelper.loadContacts(this))
 
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.READ_CONTACTS
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            loadDeviceContacts()
+        }
+
         adapter = ContactAdapter(
             items = filteredContacts,
             onSendClick = { contact ->
@@ -1191,6 +1256,7 @@ class MainActivity : AppCompatActivity() {
         rvContacts.adapter = adapter
 
         refreshCategories()
+        refreshSearchSuggestions()
         applyFilter()
         refreshScheduleButtonText()
         refreshPendingButtonText()
@@ -1213,6 +1279,32 @@ class MainActivity : AppCompatActivity() {
                 applyFilter()
             }
         })
+
+        etSearch.setOnItemClickListener { _, _, position, _ ->
+            val chosen = etSearch.adapter?.getItem(position)?.toString().orEmpty()
+            val cleanToken = extractSearchToken(chosen)
+            if (cleanToken.isNotEmpty() && etSearch.text.toString() != cleanToken) {
+                etSearch.setText(cleanToken)
+                etSearch.setSelection(cleanToken.length)
+            }
+            applyFilter()
+        }
+
+        etSearch.setOnClickListener {
+            if (ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.READ_CONTACTS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestContactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+            } else if (deviceContactsCache.isEmpty()) {
+                loadDeviceContacts()
+                refreshSearchSuggestions()
+            }
+            if ((etSearch.adapter?.count ?: 0) > 0) {
+                etSearch.showDropDown()
+            }
+        }
 
         spCategory.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -1708,6 +1800,7 @@ class MainActivity : AppCompatActivity() {
         if (hasPermission) {
             if (deviceContactsCache.isEmpty()) {
                 loadDeviceContacts()
+                refreshSearchSuggestions()
             }
             showAddContactDialog()
         } else {
@@ -1949,6 +2042,7 @@ class MainActivity : AppCompatActivity() {
                     )
                     LocalStorageHelper.saveContacts(this, allContacts)
                     refreshCategories()
+                    refreshSearchSuggestions()
                     applyFilter()
                 }
             }
@@ -2023,6 +2117,7 @@ class MainActivity : AppCompatActivity() {
                     )
                     LocalStorageHelper.saveContacts(this, allContacts)
                     refreshCategories()
+                    refreshSearchSuggestions()
                     applyFilter()
                     Toast.makeText(this, "تم تحديث البيانات", Toast.LENGTH_SHORT).show()
                 }
@@ -2080,7 +2175,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyFilter() {
-        val q = etSearch.text.toString().trim().lowercase()
+        val q = extractSearchToken(etSearch.text.toString()).lowercase()
         val selectedCat = spCategory.selectedItem?.toString() ?: "الكل"
 
         filteredContacts.clear()
