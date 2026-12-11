@@ -32,10 +32,13 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -123,6 +126,14 @@ class MainActivity : AppCompatActivity() {
         val createdAt: String
     )
 
+    private data class ContactNoteItem(
+        val id: String,
+        var contactName: String,
+        var textNote: String,
+        var imagePath: String,
+        val createdAt: String
+    )
+
     private lateinit var rootLayout: ViewGroup
     private lateinit var etSearch: EditText
     private lateinit var spCategory: Spinner
@@ -144,6 +155,7 @@ class MainActivity : AppCompatActivity() {
     private var btnDarkMode: Button? = null
     private var btnSchedule: Button? = null
     private var btnPendingNet: Button? = null
+    private var btnNotes: Button? = null
     private var isDarkMode: Boolean = false
 
     private val allContacts = mutableListOf<ContactItem>()
@@ -151,6 +163,7 @@ class MainActivity : AppCompatActivity() {
     private val deviceContactsCache = mutableListOf<DeviceContactEntry>()
     private val messageSchedules = mutableListOf<ScheduledMessageItem>()
     private val pendingOfflineQueue = mutableListOf<PendingOfflineItem>()
+    private val contactNotes = mutableListOf<ContactNoteItem>()
     private var selectedImageUri: Uri? = null
     private lateinit var adapter: ContactAdapter
 
@@ -166,6 +179,11 @@ class MainActivity : AppCompatActivity() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var netPromptShown = false
     private var isRefreshingCategories = false
+
+    // متغيرات خاصة بإضافة/تعديل ملاحظة صورة
+    private var draftNoteImagePath: String = ""
+    private var draftNoteImagePreview: ImageView? = null
+    private var draftNoteImageStatus: TextView? = null
 
     private val daysList = listOf(
         "الكل", "السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"
@@ -194,6 +212,32 @@ class MainActivity : AppCompatActivity() {
             btnClearImage.visibility = View.VISIBLE
             tvImageName.text = "صورة مرفقة (إرسال الصورة فقط بدون أي بيان أو نص)"
             adapter.notifyDataSetChanged()
+        }
+    }
+
+    private val pickNoteImageLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            val savedPath = copyUriToNotesStorage(uri)
+            if (savedPath.isNotEmpty()) {
+                draftNoteImagePath = savedPath
+                val f = File(savedPath)
+                if (f.exists()) {
+                    draftNoteImagePreview?.setImageURI(Uri.fromFile(f))
+                    draftNoteImagePreview?.visibility = View.VISIBLE
+                }
+                draftNoteImageStatus?.text = "تم حفظ صورة الملاحظة محلياً"
+            } else {
+                Toast.makeText(this, "تعذر حفظ صورة الملاحظة", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -241,6 +285,7 @@ class MainActivity : AppCompatActivity() {
         loadScheduleMeta()
         loadMessageSchedules()
         loadPendingOfflineQueue()
+        loadContactNotes()
         bindViews()
         setupData()
         setupListeners()
@@ -253,6 +298,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         updateStats()
         refreshPendingButtonText()
+        refreshNotesButtonText()
         if (isInternetConnected() && pendingOfflineQueue.isNotEmpty() && !netPromptShown && !isFinishing) {
             promptSendPendingOffline()
         }
@@ -278,6 +324,353 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         super.onDestroy()
+    }
+
+    private fun copyUriToNotesStorage(uri: Uri): String {
+        return try {
+            val dir = File(filesDir, "contact_notes")
+            if (!dir.exists()) dir.mkdirs()
+            val outFile = File(dir, "note_${System.currentTimeMillis()}.jpg")
+            contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (outFile.exists() && outFile.length() > 0L) outFile.absolutePath else ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun loadContactNotes() {
+        contactNotes.clear()
+        val prefs = getSharedPreferences("wa_contact_notes", Context.MODE_PRIVATE)
+        val raw = prefs.getString("notes_json", "[]") ?: "[]"
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                contactNotes.add(
+                    ContactNoteItem(
+                        id = obj.optString("id"),
+                        contactName = obj.optString("contactName"),
+                        textNote = obj.optString("textNote"),
+                        imagePath = obj.optString("imagePath"),
+                        createdAt = obj.optString("createdAt")
+                    )
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun saveContactNotes() {
+        val arr = JSONArray()
+        contactNotes.forEach { n ->
+            val obj = JSONObject().apply {
+                put("id", n.id)
+                put("contactName", n.contactName)
+                put("textNote", n.textNote)
+                put("imagePath", n.imagePath)
+                put("createdAt", n.createdAt)
+            }
+            arr.put(obj)
+        }
+        val prefs = getSharedPreferences("wa_contact_notes", Context.MODE_PRIVATE)
+        prefs.edit().putString("notes_json", arr.toString()).apply()
+        refreshNotesButtonText()
+    }
+
+    private fun refreshNotesButtonText() {
+        btnNotes?.text = "الملاحظات (${contactNotes.size})"
+    }
+
+    private fun showNotesHubDialog(preselectedName: String = "") {
+        val options = arrayOf(
+            "+ إضافة ملاحظة (نص أو صورة) مرتبطة باسم",
+            "عرض الملاحظات حسب الاسم (${contactNotes.size})"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(if (preselectedName.isNotBlank()) "ملاحظات: $preselectedName" else "ملاحظات الأسماء (نص وصور)")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showAddOrEditNoteDialog(existing = null, defaultName = preselectedName)
+                    1 -> showNotesByNameDialog(filterName = preselectedName)
+                }
+            }
+            .show()
+    }
+
+    private fun showAddOrEditNoteDialog(existing: ContactNoteItem?, defaultName: String = "") {
+        val hasContactsPerm = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasContactsPerm && deviceContactsCache.isEmpty()) {
+            loadDeviceContacts()
+        }
+
+        draftNoteImagePath = existing?.imagePath.orEmpty()
+
+        val scroll = ScrollView(this)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 16)
+        }
+
+        val etName = AutoCompleteTextView(this).apply {
+            hint = "اسم الشخص / الجهة (اكتب أو اضغط لاقتراح الأسماء)"
+            threshold = 0
+            setText(existing?.contactName ?: defaultName)
+        }
+
+        val nameSuggestions = linkedSetOf<String>()
+        allContacts.map { it.name.trim() }.filter { it.isNotEmpty() }.forEach { nameSuggestions.add(it) }
+        deviceContactsCache.map { it.name.trim() }.filter { it.isNotEmpty() }.forEach { nameSuggestions.add(it) }
+        contactNotes.map { it.contactName.trim() }.filter { it.isNotEmpty() }.forEach { nameSuggestions.add(it) }
+
+        if (nameSuggestions.isNotEmpty()) {
+            val adapterNames = ArrayAdapter(
+                this,
+                android.R.layout.simple_dropdown_item_1line,
+                nameSuggestions.toList()
+            )
+            etName.setAdapter(adapterNames)
+            etName.setOnClickListener { etName.showDropDown() }
+            etName.setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) etName.post { etName.showDropDown() }
+            }
+        }
+
+        val etNoteText = EditText(this).apply {
+            hint = "اكتب ملاحظة نصية مرتبطة بهذا الاسم..."
+            minLines = 3
+            setText(existing?.textNote.orEmpty())
+        }
+
+        val ivNoteImg = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                340
+            ).apply { topMargin = 12 }
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+        }
+
+        val tvNoteImgStatus = TextView(this).apply {
+            text = if (draftNoteImagePath.isNotBlank()) "صورة محفوظة مسبقاً" else "بدون صورة ملاحظة"
+            setPadding(0, 8, 0, 8)
+        }
+
+        if (draftNoteImagePath.isNotBlank()) {
+            val f = File(draftNoteImagePath)
+            if (f.exists()) {
+                ivNoteImg.setImageURI(Uri.fromFile(f))
+                ivNoteImg.visibility = View.VISIBLE
+            }
+        }
+
+        draftNoteImagePreview = ivNoteImg
+        draftNoteImageStatus = tvNoteImgStatus
+
+        val btnPickNotePhoto = Button(this).apply {
+            text = "إرفاق / تغيير صورة ملاحظة"
+            setOnClickListener {
+                pickNoteImageLauncher.launch(arrayOf("image/*"))
+            }
+        }
+
+        val btnRemoveNotePhoto = Button(this).apply {
+            text = "إزالة صورة الملاحظة"
+            setOnClickListener {
+                draftNoteImagePath = ""
+                ivNoteImg.setImageDrawable(null)
+                ivNoteImg.visibility = View.GONE
+                tvNoteImgStatus.text = "بدون صورة ملاحظة"
+            }
+        }
+
+        layout.addView(TextView(this).apply { text = "الاسم المرتبط بالملاحظة:" })
+        layout.addView(etName)
+        layout.addView(TextView(this).apply {
+            text = "الملاحظة النصية:"
+            setPadding(0, 12, 0, 0)
+        })
+        layout.addView(etNoteText)
+        layout.addView(btnPickNotePhoto)
+        layout.addView(btnRemoveNotePhoto)
+        layout.addView(tvNoteImgStatus)
+        layout.addView(ivNoteImg)
+        scroll.addView(layout)
+
+        AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "إضافة ملاحظة بالاسم" else "تعديل ملاحظة: ${existing.contactName}")
+            .setView(scroll)
+            .setPositiveButton("حفظ الملاحظة") { _, _ ->
+                val targetName = etName.text.toString().trim()
+                val noteTxt = etNoteText.text.toString().trim()
+                if (targetName.isEmpty()) {
+                    Toast.makeText(this, "اكتب الاسم المطلوب أولاً", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (noteTxt.isEmpty() && draftNoteImagePath.isEmpty()) {
+                    Toast.makeText(this, "اكتب ملاحظة نصية أو أرفق صورة", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+
+                if (existing == null) {
+                    contactNotes.add(
+                        0,
+                        ContactNoteItem(
+                            id = System.currentTimeMillis().toString(),
+                            contactName = targetName,
+                            textNote = noteTxt,
+                            imagePath = draftNoteImagePath,
+                            createdAt = "${currentDayArabic()} • ${currentTimeString()}"
+                        )
+                    )
+                } else {
+                    val idx = contactNotes.indexOfFirst { it.id == existing.id }
+                    if (idx >= 0) {
+                        contactNotes[idx] = existing.copy(
+                            contactName = targetName,
+                            textNote = noteTxt,
+                            imagePath = draftNoteImagePath
+                        )
+                    }
+                }
+                saveContactNotes()
+                draftNoteImagePreview = null
+                draftNoteImageStatus = null
+                draftNoteImagePath = ""
+                Toast.makeText(this, "تم حفظ ملاحظة لـ: $targetName", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("إلغاء") { _, _ ->
+                draftNoteImagePreview = null
+                draftNoteImageStatus = null
+                draftNoteImagePath = ""
+            }
+            .show()
+    }
+
+    private fun showNotesByNameDialog(filterName: String = "") {
+        val matchingNotes = if (filterName.isNotBlank()) {
+            contactNotes.filter { it.contactName.equals(filterName.trim(), ignoreCase = true) }
+        } else {
+            contactNotes.toList()
+        }
+
+        if (matchingNotes.isEmpty()) {
+            val msg = if (filterName.isNotBlank()) {
+                "لا توجد ملاحظات مسجلة باسم: $filterName"
+            } else {
+                "لا توجد ملاحظات محفوظة بعد"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val labels = matchingNotes.map { n ->
+            val imgTag = if (n.imagePath.isNotBlank()) "[صورة] " else ""
+            val txtPart = if (n.textNote.isNotBlank()) n.textNote else "(ملاحظة صورة)"
+            "$imgTag${n.contactName} (${n.createdAt})\n$txtPart"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle(
+                if (filterName.isNotBlank()) "ملاحظات: $filterName (${matchingNotes.size})"
+                else "كل ملاحظات الأسماء (${matchingNotes.size})"
+            )
+            .setItems(labels) { _, which ->
+                val chosenNote = matchingNotes[which]
+                showSingleNoteActionsDialog(chosenNote)
+            }
+            .setPositiveButton("+ إضافة ملاحظة") { _, _ ->
+                showAddOrEditNoteDialog(existing = null, defaultName = filterName)
+            }
+            .setNegativeButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showSingleNoteActionsDialog(note: ContactNoteItem) {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+        box.addView(TextView(this).apply {
+            text = "الاسم: ${note.contactName}\nالتاريخ: ${note.createdAt}"
+        })
+        if (note.textNote.isNotBlank()) {
+            box.addView(TextView(this).apply {
+                text = "\nالنص:\n${note.textNote}"
+                setPadding(0, 8, 0, 12)
+            })
+        }
+        if (note.imagePath.isNotBlank()) {
+            val f = File(note.imagePath)
+            if (f.exists()) {
+                val iv = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        420
+                    )
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    setImageURI(Uri.fromFile(f))
+                }
+                box.addView(iv)
+            }
+        }
+        scroll.addView(box)
+
+        AlertDialog.Builder(this)
+            .setTitle("تفاصيل الملاحظة")
+            .setView(scroll)
+            .setPositiveButton("تعديل") { _, _ ->
+                showAddOrEditNoteDialog(existing = note)
+            }
+            .setNeutralButton("مشاركة الصورة") { _, _ ->
+                shareNoteImageIfAvailable(note)
+            }
+            .setNegativeButton("حذف") { _, _ ->
+                contactNotes.removeAll { it.id == note.id }
+                if (note.imagePath.isNotBlank()) {
+                    try {
+                        File(note.imagePath).delete()
+                    } catch (_: Exception) {
+                    }
+                }
+                saveContactNotes()
+                Toast.makeText(this, "تم حذف الملاحظة", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun shareNoteImageIfAvailable(note: ContactNoteItem) {
+        if (note.imagePath.isBlank()) {
+            Toast.makeText(this, "لا توجد صورة مرفقة في هذه الملاحظة", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val file = File(note.imagePath)
+        if (!file.exists()) {
+            Toast.makeText(this, "ملف الصورة غير موجود", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val uri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                file
+            )
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "مشاركة صورة الملاحظة"))
+        } catch (_: Exception) {
+            Toast.makeText(this, "تعذر مشاركة صورة الملاحظة", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun safeSetImageUri(imageView: ImageView, uri: Uri) {
@@ -678,6 +1071,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         (btnBackup.parent as? ViewGroup)?.let { parent ->
+            val notesBtn = Button(this).apply {
+                text = "الملاحظات (${contactNotes.size})"
+                setOnClickListener {
+                    showNotesHubDialog()
+                }
+            }
             val pendingBtn = Button(this).apply {
                 text = "بانتظار النت (${pendingOfflineQueue.size})"
                 setOnClickListener {
@@ -698,9 +1097,11 @@ class MainActivity : AppCompatActivity() {
                     applyThemeMode()
                 }
             }
+            parent.addView(notesBtn)
             parent.addView(pendingBtn)
             parent.addView(schedBtn)
             parent.addView(darkBtn)
+            btnNotes = notesBtn
             btnPendingNet = pendingBtn
             btnSchedule = schedBtn
             btnDarkMode = darkBtn
@@ -725,6 +1126,7 @@ class MainActivity : AppCompatActivity() {
         btnDarkMode?.text = if (isDarkMode) "الوضع النهاري" else "الوضع الليلي"
         refreshScheduleButtonText()
         refreshPendingButtonText()
+        refreshNotesButtonText()
         val bgMain = if (isDarkMode) Color.parseColor("#121212") else Color.parseColor("#FFFFFF")
         val surfaceBg = if (isDarkMode) Color.parseColor("#1E1E1E") else Color.parseColor("#F5F5F5")
         val textPrimary = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
@@ -792,6 +1194,7 @@ class MainActivity : AppCompatActivity() {
         applyFilter()
         refreshScheduleButtonText()
         refreshPendingButtonText()
+        refreshNotesButtonText()
     }
 
     private fun setupListeners() {
@@ -1578,6 +1981,15 @@ class MainActivity : AppCompatActivity() {
         attachCategoryPicker(layout, etCat, contact.category)
         val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, meta.day, meta.repeat, meta.scheduledTime)
 
+        val btnOpenNotesForContact = Button(this).apply {
+            val countForName = contactNotes.count { it.contactName.equals(contact.name.trim(), ignoreCase = true) }
+            text = "ملاحظات الاسم (نص وصور) ($countForName)"
+            setOnClickListener {
+                showNotesHubDialog(preselectedName = contact.name)
+            }
+        }
+        layout.addView(btnOpenNotesForContact)
+
         AlertDialog.Builder(this)
             .setTitle("تعديل جهة الاتصال والتصنيف والجدولة")
             .setView(layout)
@@ -1693,7 +2105,7 @@ class MainActivity : AppCompatActivity() {
         val activeSched = messageSchedules.count { it.isActive }
         val netStatus = if (isInternetConnected()) "متصل" else "بلا نت"
         val nowLabel = "${currentDayArabic()} • ${currentTimeString()}"
-        tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount | مجدول: $activeSched | معلّق: ${pendingOfflineQueue.size} | $netStatus • $nowLabel"
+        tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount | مجدول: $activeSched | ملاحظات: ${contactNotes.size} | معلّق: ${pendingOfflineQueue.size} | $netStatus • $nowLabel"
     }
 
     private fun showBackupMenu() {
@@ -1768,7 +2180,10 @@ class MainActivity : AppCompatActivity() {
                 holder.ivThumb.visibility = View.GONE
             }
 
-            holder.tvName.text = if (item.isSent) "✓ ${item.name}" else item.name
+            val noteCount = contactNotes.count { it.contactName.equals(item.name.trim(), ignoreCase = true) }
+            val noteBadge = if (noteCount > 0) " [$noteCount ملاحظة]" else ""
+            val baseName = if (item.isSent) "✓ ${item.name}" else item.name
+            holder.tvName.text = "$baseName$noteBadge"
 
             val timePart = if (meta.scheduledTime.isNotBlank()) " • ${meta.scheduledTime}" else ""
             holder.tvSub.text = "${meta.day} • ${meta.repeat}$timePart"
