@@ -293,7 +293,7 @@ class MainActivity : AppCompatActivity() {
         if (granted) {
             loadDeviceContacts()
         } else {
-            Toast.makeText(this, "يمكنك استخدام جهات الاتصال المحفوظة في التطبيق أو السماح للهاتف", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "يمكنك إضافة جهات الاتصال وتصنيفها مباشرة أو السماح للهاتف", Toast.LENGTH_SHORT).show()
         }
         pendingContactDialogCallback?.invoke()
         pendingContactDialogCallback = null
@@ -344,7 +344,7 @@ class MainActivity : AppCompatActivity() {
             }, 1200L)
         } else if (isBatchRunning && batchIndex >= batchQueue.size) {
             stopBatchSending()
-            Toast.makeText(this, "اكتمل الإرسال الجماعي لجميع الأسماء المختارة", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "اكتمل الإرسال الجماعي لجميع الأسماء المؤشّرة", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -528,147 +528,6 @@ class MainActivity : AppCompatActivity() {
         }
         parentLayout.addView(btnPickContactName)
         parentLayout.addView(etName)
-    }
-
-    private fun showBulkRecipientsSelectionDialog() {
-        val sourceList = if (filteredContacts.isNotEmpty()) filteredContacts.toList() else allContacts.toList()
-        if (sourceList.isEmpty()) {
-            Toast.makeText(this, "لا توجد جهات اتصال متاحة للإرسال الجماعي", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val selectedIds = sourceList.filter { it.isSelected }.map { it.id }.toMutableSet()
-        if (selectedIds.isEmpty()) {
-            sourceList.forEach { selectedIds.add(it.id) }
-        }
-
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(32, 20, 32, 8)
-        }
-
-        val etFilter = EditText(this).apply {
-            hint = "ابحث عن اسم أو رقم للإرسال الجماعي..."
-            setText("")
-        }
-
-        val tvSummary = TextView(this).apply {
-            setPadding(4, 8, 4, 8)
-        }
-
-        val btnToggleAll = Button(this).apply {
-            text = "تحديد / إلغاء الكل"
-        }
-
-        val lvItems = ListView(this).apply {
-            choiceMode = ListView.CHOICE_MODE_MULTIPLE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                620
-            )
-        }
-
-        var visibleList = sourceList.toList()
-        val listAdapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_list_item_multiple_choice,
-            visibleList.map { "${it.name} • ${it.phone} (${it.category})" }.toMutableList()
-        )
-        lvItems.adapter = listAdapter
-
-        fun refreshBulkSummary() {
-            val chosenNames = sourceList.filter { it.id in selectedIds }.map { it.name }
-            val preview = if (chosenNames.isEmpty()) {
-                "لم يتم اختيار أي اسم"
-            } else {
-                "الأسماء المختارة (${chosenNames.size}): ${chosenNames.take(5).joinToString("، ")}${if (chosenNames.size > 5) "..." else ""}"
-            }
-            tvSummary.text = preview
-        }
-
-        fun syncCheckStates() {
-            for (i in visibleList.indices) {
-                lvItems.setItemChecked(i, visibleList[i].id in selectedIds)
-            }
-            refreshBulkSummary()
-        }
-
-        fun applyBulkFilter(queryText: String) {
-            val q = queryText.trim().lowercase()
-            visibleList = if (q.isEmpty()) {
-                sourceList.toList()
-            } else {
-                sourceList.filter { item ->
-                    item.name.lowercase().contains(q) ||
-                        item.phone.contains(q) ||
-                        item.category.lowercase().contains(q)
-                }
-            }
-            listAdapter.clear()
-            listAdapter.addAll(visibleList.map { "${it.name} • ${it.phone} (${it.category})" })
-            listAdapter.notifyDataSetChanged()
-            syncCheckStates()
-        }
-
-        lvItems.setOnItemClickListener { _, _, position, _ ->
-            if (position in visibleList.indices) {
-                val target = visibleList[position]
-                if (lvItems.isItemChecked(position)) {
-                    selectedIds.add(target.id)
-                } else {
-                    selectedIds.remove(target.id)
-                }
-                refreshBulkSummary()
-            }
-        }
-
-        btnToggleAll.setOnClickListener {
-            val allVisibleChecked = visibleList.isNotEmpty() && visibleList.all { it.id in selectedIds }
-            if (allVisibleChecked) {
-                visibleList.forEach { selectedIds.remove(it.id) }
-            } else {
-                visibleList.forEach { selectedIds.add(it.id) }
-            }
-            syncCheckStates()
-        }
-
-        etFilter.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                applyBulkFilter(s?.toString().orEmpty())
-            }
-        })
-
-        box.addView(etFilter)
-        box.addView(btnToggleAll)
-        box.addView(tvSummary)
-        box.addView(lvItems)
-
-        syncCheckStates()
-
-        AlertDialog.Builder(this)
-            .setTitle("الأسماء المطلوبة للإرسال الجماعي")
-            .setView(box)
-            .setPositiveButton("بدء الإرسال الجماعي") { _, _ ->
-                val finalTargets = sourceList.filter { it.id in selectedIds }
-                if (finalTargets.isEmpty()) {
-                    Toast.makeText(this, "اختر اسماً واحداً على الأقل للإرسال الجماعي", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                allContacts.forEach { c -> c.isSelected = c.id in selectedIds }
-                LocalStorageHelper.saveContacts(this, allContacts)
-                adapter.notifyDataSetChanged()
-                updateStats()
-
-                batchQueue.clear()
-                batchQueue.addAll(finalTargets)
-                batchIndex = 0
-                isBatchRunning = true
-                sendNextInBatch()
-            }
-            .setNegativeButton("إلغاء", null)
-            .show()
     }
 
     private fun openSearchSuggestionsDialog() {
@@ -1636,6 +1495,18 @@ class MainActivity : AppCompatActivity() {
         rvContacts = findViewById(R.id.rvContacts)
         tvStats = findViewById(R.id.tvStats)
 
+        btnAddContact.text = "+ إضافة اسم"
+        btnSelectAll.text = "تحديد الكل"
+        btnSendNext.text = "إرسال واتس"
+
+        rvContacts.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.MATCH_PARENT
+        ).apply {
+            topMargin = 12
+            bottomMargin = 16
+        }
+
         (etSearch.parent as? ViewGroup)?.let { searchParent ->
             val suggestBtn = Button(this).apply {
                 text = "مقترحات"
@@ -1861,7 +1732,17 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            showBulkRecipientsSelectionDialog()
+            val checkedContacts = filteredContacts.filter { it.isSelected }
+            if (checkedContacts.isEmpty()) {
+                Toast.makeText(this, "أشّر على الأسماء المطلوبة للإرسال الجماعي أولاً", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            batchQueue.clear()
+            batchQueue.addAll(checkedContacts)
+            batchIndex = 0
+            isBatchRunning = true
+            sendNextInBatch()
         }
 
         btnAddContact.setOnClickListener {
@@ -2414,7 +2295,7 @@ class MainActivity : AppCompatActivity() {
             hint = "رقم الهاتف (مثال: 77xxxxxxx)"
         }
         val etCat = EditText(this).apply {
-            hint = "أو اكتب تصنيفاً جديداً"
+            hint = "التصنيف (اختر أو اكتب تصنيفاً جديداً)"
             setText("عام")
         }
 
@@ -2424,7 +2305,7 @@ class MainActivity : AppCompatActivity() {
         val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, currentDayArabic(), "مرة واحدة", "")
 
         AlertDialog.Builder(this)
-            .setTitle("إضافة جهة اتصال")
+            .setTitle("إضافة جهة اتصال وتصنيفها")
             .setView(layout)
             .setPositiveButton("حفظ") { _, _ ->
                 val name = etName.text.toString().trim()
@@ -2454,6 +2335,7 @@ class MainActivity : AppCompatActivity() {
                     LocalStorageHelper.saveContacts(this, allContacts)
                     refreshCategories()
                     applyFilter()
+                    Toast.makeText(this, "تمت إضافة $name ضمن ($cat)", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("إلغاء", null)
@@ -2697,8 +2579,9 @@ class MainActivity : AppCompatActivity() {
             val baseName = if (item.isSent) "✓ ${item.name}" else item.name
             holder.tvName.text = "$baseName$noteBadge"
 
+            val catText = if (item.category.isNotBlank()) " • ${item.category}" else ""
             val timePart = if (meta.scheduledTime.isNotBlank()) " • ${meta.scheduledTime}" else ""
-            holder.tvSub.text = "${meta.day} • ${meta.repeat}$timePart"
+            holder.tvSub.text = "${item.phone}$catText • ${meta.day} • ${meta.repeat}$timePart"
 
             val textColor = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
             val btnBg = if (isDarkMode) Color.parseColor("#2A2A2A") else Color.parseColor("#E0E0E0")
