@@ -177,6 +177,7 @@ class MainActivity : AppCompatActivity() {
     private var btnSchedule: Button? = null
     private var btnPendingNet: Button? = null
     private var btnNotes: Button? = null
+    private var btnSavedContactsView: Button? = null
     private var isDarkMode: Boolean = false
 
     private val allContacts = mutableListOf<ContactItem>()
@@ -330,6 +331,7 @@ class MainActivity : AppCompatActivity() {
         updateStats()
         refreshPendingButtonText()
         refreshNotesButtonText()
+        refreshSavedContactsButtonText()
         if (isInternetConnected() && pendingOfflineQueue.isNotEmpty() && !netPromptShown && !isFinishing) {
             promptSendPendingOffline()
         }
@@ -528,6 +530,137 @@ class MainActivity : AppCompatActivity() {
         }
         parentLayout.addView(btnPickContactName)
         parentLayout.addView(etName)
+    }
+
+    private fun showSavedContactsDialog() {
+        if (allContacts.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("الأسماء المحفوظة (0)")
+                .setMessage("لا توجد أسماء محفوظة بعد. اضغط (+ إضافة اسم) لإضافة وتصنيف الأسماء.")
+                .setPositiveButton("+ إضافة اسم") { _, _ ->
+                    openAddContactWithDeviceSuggestions()
+                }
+                .setNegativeButton("إغلاق", null)
+                .show()
+            return
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 20, 32, 8)
+        }
+
+        val etFilter = EditText(this).apply {
+            hint = "ابحث بالاسم أو الرقم أو التصنيف..."
+            setText("")
+        }
+
+        val tvCount = TextView(this).apply {
+            text = "إجمالي المحفوظ: ${allContacts.size}"
+            setPadding(4, 6, 4, 8)
+        }
+
+        val lvSaved = ListView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                620
+            )
+        }
+
+        var currentList = allContacts.toList()
+        fun formatRow(c: ContactItem): String {
+            val check = if (c.isSelected) "☑" else "☐"
+            val sent = if (c.isSent) " (✓)" else ""
+            return "$check ${c.name} • ${c.phone} [${c.category}]$sent"
+        }
+
+        val listAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_list_item_1,
+            currentList.map { formatRow(it) }.toMutableList()
+        )
+        lvSaved.adapter = listAdapter
+
+        fun refreshSavedList(qStr: String) {
+            val q = qStr.trim().lowercase()
+            currentList = if (q.isEmpty()) {
+                allContacts.toList()
+            } else {
+                allContacts.filter { c ->
+                    c.name.lowercase().contains(q) ||
+                        c.phone.contains(q) ||
+                        c.category.lowercase().contains(q)
+                }
+            }
+            tvCount.text = "المعروض: ${currentList.size} من ${allContacts.size}"
+            listAdapter.clear()
+            listAdapter.addAll(currentList.map { formatRow(it) })
+            listAdapter.notifyDataSetChanged()
+        }
+
+        etFilter.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                refreshSavedList(s?.toString().orEmpty())
+            }
+        })
+
+        box.addView(etFilter)
+        box.addView(tvCount)
+        box.addView(lvSaved)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("الأسماء المحفوظة (${allContacts.size})")
+            .setView(box)
+            .setPositiveButton("+ إضافة اسم") { _, _ ->
+                openAddContactWithDeviceSuggestions()
+            }
+            .setNegativeButton("إغلاق", null)
+            .create()
+
+        lvSaved.setOnItemClickListener { _, _, position, _ ->
+            if (position in currentList.indices) {
+                val chosen = currentList[position]
+                val opts = arrayOf(
+                    if (chosen.isSelected) "إلغاء التأشير للإرسال الجماعي" else "تأشير للإرسال الجماعي",
+                    "إرسال واتساب الآن",
+                    "تعديل الاسم / الرقم / التصنيف",
+                    "حذف الاسم"
+                )
+                AlertDialog.Builder(this)
+                    .setTitle("${chosen.name} (${chosen.category})")
+                    .setItems(opts) { _, optIdx ->
+                        when (optIdx) {
+                            0 -> {
+                                chosen.isSelected = !chosen.isSelected
+                                LocalStorageHelper.saveContacts(this, allContacts)
+                                adapter.notifyDataSetChanged()
+                                updateStats()
+                                refreshSavedList(etFilter.text.toString())
+                            }
+                            1 -> {
+                                dialog.dismiss()
+                                sendSingleContact(chosen)
+                            }
+                            2 -> {
+                                dialog.dismiss()
+                                showEditContactDialog(chosen)
+                            }
+                            3 -> {
+                                allContacts.removeAll { it.id == chosen.id }
+                                LocalStorageHelper.saveContacts(this, allContacts)
+                                refreshCategories()
+                                applyFilter()
+                                refreshSavedList(etFilter.text.toString())
+                            }
+                        }
+                    }
+                    .show()
+            }
+        }
+
+        dialog.show()
     }
 
     private fun openSearchSuggestionsDialog() {
@@ -732,6 +865,10 @@ class MainActivity : AppCompatActivity() {
     private fun refreshNotesButtonText() {
         val total = textNotes.size + imageNotes.size
         btnNotes?.text = "الملاحظات ($total)"
+    }
+
+    private fun refreshSavedContactsButtonText() {
+        btnSavedContactsView?.text = "الأسماء (${allContacts.size})"
     }
 
     private fun buildUnifiedNotesList(filterName: String = ""): List<UnifiedNoteEntry> {
@@ -1477,6 +1614,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun makeRowButton(label: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 12f
+            setPadding(8, 6, 8, 6)
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply {
+                setMargins(3, 3, 3, 3)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
     private fun bindViews() {
         rootLayout = findViewById<View>(android.R.id.content) as ViewGroup
         etSearch = findViewById(R.id.etSearch)
@@ -1496,20 +1649,14 @@ class MainActivity : AppCompatActivity() {
         tvStats = findViewById(R.id.tvStats)
 
         btnAddContact.text = "+ إضافة اسم"
+        btnBackup.text = "نسخ/استيراد"
         btnSelectAll.text = "تحديد الكل"
         btnSendNext.text = "إرسال واتس"
-
-        rvContacts.layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.MATCH_PARENT
-        ).apply {
-            topMargin = 12
-            bottomMargin = 16
-        }
 
         (etSearch.parent as? ViewGroup)?.let { searchParent ->
             val suggestBtn = Button(this).apply {
                 text = "مقترحات"
+                textSize = 12f
                 setOnClickListener {
                     openSearchSuggestionsDialog()
                 }
@@ -1530,37 +1677,74 @@ class MainActivity : AppCompatActivity() {
             spDayFilter = daySpinner
         }
 
-        (btnBackup.parent as? ViewGroup)?.let { parent ->
-            val notesBtn = Button(this).apply {
-                text = "الملاحظات (${textNotes.size + imageNotes.size})"
-                setOnClickListener {
-                    showNotesHubDialog()
-                }
+        val oldRow = btnBackup.parent as? ViewGroup
+        val grandParent = oldRow?.parent as? ViewGroup
+        if (oldRow != null && grandParent != null) {
+            val rowIndex = grandParent.indexOfChild(oldRow)
+            oldRow.removeAllViews()
+            grandParent.removeView(oldRow)
+
+            val buttonsContainer = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             }
-            val pendingBtn = Button(this).apply {
-                text = "بانتظار النت (${pendingOfflineQueue.size})"
-                setOnClickListener {
-                    showPendingOfflineDialog()
-                }
+
+            val row1 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             }
-            val schedBtn = Button(this).apply {
-                text = "الجدول (${messageSchedules.count { it.isActive }})"
-                setOnClickListener {
-                    showSchedulesManagerDialog()
-                }
+            val addBtn = makeRowButton("+ إضافة اسم") {
+                openAddContactWithDeviceSuggestions()
             }
-            val darkBtn = Button(this).apply {
-                text = if (isDarkMode) "الوضع النهاري" else "الوضع الليلي"
-                setOnClickListener {
-                    isDarkMode = !isDarkMode
-                    saveDarkModePref(isDarkMode)
-                    applyThemeMode()
-                }
+            val savedBtn = makeRowButton("الأسماء (${allContacts.size})") {
+                showSavedContactsDialog()
             }
-            parent.addView(notesBtn)
-            parent.addView(pendingBtn)
-            parent.addView(schedBtn)
-            parent.addView(darkBtn)
+            val backupBtn = makeRowButton("نسخ/استيراد") {
+                showBackupMenu()
+            }
+            row1.addView(addBtn)
+            row1.addView(savedBtn)
+            row1.addView(backupBtn)
+
+            val row2 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val notesBtn = makeRowButton("الملاحظات (${textNotes.size + imageNotes.size})") {
+                showNotesHubDialog()
+            }
+            val pendingBtn = makeRowButton("بانتظار النت (${pendingOfflineQueue.size})") {
+                showPendingOfflineDialog()
+            }
+            val schedBtn = makeRowButton("الجدول (${messageSchedules.count { it.isActive }})") {
+                showSchedulesManagerDialog()
+            }
+            val darkBtn = makeRowButton(if (isDarkMode) "الوضع النهاري" else "الوضع الليلي") {
+                isDarkMode = !isDarkMode
+                saveDarkModePref(isDarkMode)
+                applyThemeMode()
+            }
+            row2.addView(notesBtn)
+            row2.addView(pendingBtn)
+            row2.addView(schedBtn)
+            row2.addView(darkBtn)
+
+            buttonsContainer.addView(row1)
+            buttonsContainer.addView(row2)
+            grandParent.addView(buttonsContainer, rowIndex)
+
+            btnAddContact = addBtn
+            btnSavedContactsView = savedBtn
+            btnBackup = backupBtn
             btnNotes = notesBtn
             btnPendingNet = pendingBtn
             btnSchedule = schedBtn
@@ -1587,6 +1771,7 @@ class MainActivity : AppCompatActivity() {
         refreshScheduleButtonText()
         refreshPendingButtonText()
         refreshNotesButtonText()
+        refreshSavedContactsButtonText()
         val bgMain = if (isDarkMode) Color.parseColor("#121212") else Color.parseColor("#FFFFFF")
         val surfaceBg = if (isDarkMode) Color.parseColor("#1E1E1E") else Color.parseColor("#F5F5F5")
         val textPrimary = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
@@ -1655,6 +1840,7 @@ class MainActivity : AppCompatActivity() {
         refreshScheduleButtonText()
         refreshPendingButtonText()
         refreshNotesButtonText()
+        refreshSavedContactsButtonText()
     }
 
     private fun setupListeners() {
@@ -2317,11 +2503,13 @@ class MainActivity : AppCompatActivity() {
                 if (name.isNotEmpty() && phone.isNotEmpty()) {
                     val newId = System.currentTimeMillis().toString()
                     allContacts.add(
+                        0,
                         ContactItem(
                             id = newId,
                             name = name,
                             phone = phone,
-                            category = cat
+                            category = cat,
+                            isSelected = true
                         )
                     )
                     saveScheduleMeta(
@@ -2333,9 +2521,12 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                     LocalStorageHelper.saveContacts(this, allContacts)
+                    etSearch.setText("")
+                    spDayFilter?.setSelection(0)
                     refreshCategories()
+                    spCategory.setSelection(0)
                     applyFilter()
-                    Toast.makeText(this, "تمت إضافة $name ضمن ($cat)", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "تم حفظ $name ضمن ($cat) وظهوره في القائمة", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("إلغاء", null)
@@ -2494,7 +2685,8 @@ class MainActivity : AppCompatActivity() {
         val netStatus = if (isInternetConnected()) "متصل" else "بلا نت"
         val nowLabel = "${currentDayArabic()} • ${currentTimeString()}"
         val notesTotal = textNotes.size + imageNotes.size
-        tvStats.text = "المعروض: ${filteredContacts.size} | المحدد: $selectedCount | المرسل: $sentCount | مجدول: $activeSched | ملاحظات: $notesTotal | معلّق: ${pendingOfflineQueue.size} | $netStatus • $nowLabel"
+        refreshSavedContactsButtonText()
+        tvStats.text = "المعروض: ${filteredContacts.size}/${allContacts.size} | المؤشّر: $selectedCount | المرسل: $sentCount | مجدول: $activeSched | ملاحظات: $notesTotal | معلّق: ${pendingOfflineQueue.size} | $netStatus • $nowLabel"
     }
 
     private fun showBackupMenu() {
