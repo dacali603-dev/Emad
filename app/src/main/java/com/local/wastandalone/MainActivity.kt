@@ -9,7 +9,6 @@ import android.app.TimePickerDialog
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.Network
@@ -50,7 +49,7 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
             val body = intent.getStringExtra("extra_body") ?: "حان وقت الرسالة المجدولة"
             val channelId = "wa_schedule_channel"
 
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val ch = NotificationChannel(
                     channelId,
@@ -64,11 +63,16 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra("open_due_schedules", true)
             }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
             val pi = PendingIntent.getActivity(
                 context,
                 (System.currentTimeMillis() % Int.MAX_VALUE).toInt(),
                 openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT
+                flags
             )
 
             val notif = NotificationCompat.Builder(context, channelId)
@@ -138,6 +142,16 @@ class MainActivity : AppCompatActivity() {
         var imagePath: String,
         var caption: String,
         val createdAt: String
+    )
+
+    private data class UnifiedNoteEntry(
+        val isImage: Boolean,
+        val id: String,
+        val contactName: String,
+        val createdAt: String,
+        val summaryText: String,
+        val textItem: TextNoteItem? = null,
+        val imageItem: ImageNoteItem? = null
     )
 
     private lateinit var rootLayout: ViewGroup
@@ -278,11 +292,10 @@ class MainActivity : AppCompatActivity() {
     ) { granted: Boolean ->
         if (granted) {
             loadDeviceContacts()
-            pendingContactDialogCallback?.invoke()
         } else {
-            Toast.makeText(this, "يمكنك الإدخال يدوياً أو السماح بالوصول لجهات الاتصال", Toast.LENGTH_SHORT).show()
-            pendingContactDialogCallback?.invoke()
+            Toast.makeText(this, "يمكنك استخدام جهات الاتصال المحفوظة في التطبيق أو السماح للهاتف", Toast.LENGTH_SHORT).show()
         }
+        pendingContactDialogCallback?.invoke()
         pendingContactDialogCallback = null
     }
 
@@ -311,6 +324,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         ensureDeviceContactsLoadedIfPermitted()
+        if (allContacts.isNotEmpty() && filteredContacts.isEmpty() && etSearch.text.isBlank()) {
+            applyFilter()
+        }
         updateStats()
         refreshPendingButtonText()
         refreshNotesButtonText()
@@ -345,7 +361,7 @@ class MainActivity : AppCompatActivity() {
         val hasPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.READ_CONTACTS
-        ) == PackageManager.PERMISSION_GRANTED
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (hasPerm && deviceContactsCache.isEmpty()) {
             loadDeviceContacts()
         }
@@ -355,7 +371,7 @@ class MainActivity : AppCompatActivity() {
         val hasPerm = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.READ_CONTACTS
-        ) == PackageManager.PERMISSION_GRANTED
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         if (hasPerm) {
             if (deviceContactsCache.isEmpty()) {
                 loadDeviceContacts()
@@ -367,34 +383,47 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildAllContactCandidates(): List<ScheduleContactCandidate> {
+        val candidates = mutableListOf<ScheduleContactCandidate>()
+
+        allContacts.forEach { c ->
+            val name = c.name.trim()
+            val phone = c.phone.trim()
+            if (name.isNotEmpty() || phone.isNotEmpty()) {
+                val labelName = name.ifEmpty { "بدون اسم" }
+                val label = if (phone.isNotEmpty()) "$labelName • $phone (محفوظة)" else "$labelName (محفوظة)"
+                candidates.add(
+                    ScheduleContactCandidate(
+                        displayLabel = label,
+                        name = name,
+                        phones = if (phone.isNotEmpty()) listOf(phone) else emptyList()
+                    )
+                )
+            }
+        }
+
+        deviceContactsCache.forEach { dev ->
+            if (dev.name.isNotBlank() && candidates.none { it.name.equals(dev.name, ignoreCase = true) }) {
+                val label = if (dev.phones.isNotEmpty()) {
+                    "${dev.name} • ${dev.phones.joinToString(" / ")} (الهاتف)"
+                } else {
+                    "${dev.name} (الهاتف)"
+                }
+                candidates.add(ScheduleContactCandidate(label, dev.name, dev.phones))
+            }
+        }
+
+        return candidates
+    }
+
     private fun showContactPickerForName(
         etNameTarget: EditText,
         etPhoneTarget: EditText? = null
     ) {
         runWithDeviceContacts {
-            val candidates = mutableListOf<ScheduleContactCandidate>()
-
-            deviceContactsCache.forEach { dev ->
-                if (dev.name.isNotBlank()) {
-                    val label = if (dev.phones.isNotEmpty()) {
-                        "${dev.name} • ${dev.phones.joinToString(" / ")}"
-                    } else {
-                        dev.name
-                    }
-                    candidates.add(ScheduleContactCandidate(label, dev.name, dev.phones))
-                }
-            }
-
-            allContacts.forEach { c ->
-                if (c.name.isNotBlank() && candidates.none { it.name.equals(c.name, ignoreCase = true) }) {
-                    val phones = if (c.phone.isNotBlank()) listOf(c.phone) else emptyList()
-                    val label = if (phones.isNotEmpty()) "${c.name} • ${phones.first()}" else c.name
-                    candidates.add(ScheduleContactCandidate(label, c.name, phones))
-                }
-            }
-
+            val candidates = buildAllContactCandidates()
             if (candidates.isEmpty()) {
-                Toast.makeText(this, "لا توجد جهات اتصال متاحة للاختيار", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "لا توجد جهات اتصال محفوظة أو متاحة", Toast.LENGTH_SHORT).show()
                 return@runWithDeviceContacts
             }
 
@@ -410,8 +439,7 @@ class MainActivity : AppCompatActivity() {
 
             val etFilter = EditText(this).apply {
                 hint = "ابحث بالاسم أو الرقم..."
-                setText(etNameTarget.text.toString())
-                setSelection(text.length)
+                setText("")
             }
 
             val lvResults = ListView(this).apply {
@@ -459,7 +487,7 @@ class MainActivity : AppCompatActivity() {
             box.addView(lvResults)
 
             val dialog = AlertDialog.Builder(this)
-                .setTitle("ابحث واختر الاسم (${candidates.size})")
+                .setTitle("جهات الاتصال المحفوظة والهاتف (${candidates.size})")
                 .setView(box)
                 .setNegativeButton("إغلاق", null)
                 .create()
@@ -482,7 +510,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            applyPickerSearch(etFilter.text.toString())
             dialog.show()
         }
     }
@@ -494,7 +521,7 @@ class MainActivity : AppCompatActivity() {
         etPhone: EditText? = null
     ) {
         val btnPickContactName = Button(this).apply {
-            text = "بحث واختيار من جهات الاتصال"
+            text = "بحث واختيار من جهات الاتصال المحفوظة (${allContacts.size})"
             setOnClickListener {
                 showContactPickerForName(etName, etPhone)
             }
@@ -505,14 +532,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun openSearchSuggestionsDialog() {
         runWithDeviceContacts {
-            val typedFilter = etSearch.text.toString().trim().lowercase()
             val entries = linkedMapOf<String, String>()
 
             allContacts.forEach { c ->
                 val name = c.name.trim()
                 val phone = c.phone.trim()
                 if (name.isNotEmpty() || phone.isNotEmpty()) {
-                    val label = if (phone.isNotEmpty()) "$name • $phone (التطبيق)" else "$name (التطبيق)"
+                    val label = if (phone.isNotEmpty()) "$name • $phone (محفوظة)" else "$name (محفوظة)"
                     val valToUse = if (name.isNotEmpty()) name else phone
                     entries[label] = valToUse
                 }
@@ -545,8 +571,7 @@ class MainActivity : AppCompatActivity() {
 
             val etPopupSearch = EditText(this).apply {
                 hint = "اكتب الاسم أو الرقم للبحث..."
-                setText(etSearch.text.toString())
-                setSelection(text.length)
+                setText("")
             }
 
             val lvResults = ListView(this).apply {
@@ -611,7 +636,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            filterSuggestions(typedFilter)
             dialog.show()
         }
     }
@@ -710,36 +734,127 @@ class MainActivity : AppCompatActivity() {
         btnNotes?.text = "الملاحظات ($total)"
     }
 
-    private fun showNotesHubDialog(preselectedName: String = "") {
-        ensureDeviceContactsLoadedIfPermitted()
-        val choices = arrayOf(
-            "1. الملاحظات النصية (${textNotes.size})",
-            "2. ملاحظات الصور — عرض الصورة واختيار الاسم (${imageNotes.size})"
-        )
-        AlertDialog.Builder(this)
-            .setTitle(if (preselectedName.isNotBlank()) "ملاحظات: $preselectedName" else "الملاحظات والصور (منفصلة)")
-            .setItems(choices) { _, which ->
-                when (which) {
-                    0 -> showTextNotesSectionDialog(preselectedName)
-                    1 -> showImageNotesSectionDialog(preselectedName)
-                }
+    private fun buildUnifiedNotesList(filterName: String = ""): List<UnifiedNoteEntry> {
+        val result = mutableListOf<UnifiedNoteEntry>()
+        imageNotes.forEach { img ->
+            if (filterName.isBlank() || img.contactName.equals(filterName.trim(), ignoreCase = true)) {
+                val capPart = if (img.caption.isNotBlank()) " — ${img.caption}" else ""
+                result.add(
+                    UnifiedNoteEntry(
+                        isImage = true,
+                        id = img.id,
+                        contactName = img.contactName,
+                        createdAt = img.createdAt,
+                        summaryText = "[صورة] ${img.contactName} (${img.createdAt})$capPart",
+                        imageItem = img
+                    )
+                )
             }
-            .show()
+        }
+        textNotes.forEach { txt ->
+            if (filterName.isBlank() || txt.contactName.equals(filterName.trim(), ignoreCase = true)) {
+                result.add(
+                    UnifiedNoteEntry(
+                        isImage = false,
+                        id = txt.id,
+                        contactName = txt.contactName,
+                        createdAt = txt.createdAt,
+                        summaryText = "[نص] ${txt.contactName} (${txt.createdAt})\n${txt.noteText}",
+                        textItem = txt
+                    )
+                )
+            }
+        }
+        return result
     }
 
-    private fun showTextNotesSectionDialog(preselectedName: String = "") {
-        val actions = arrayOf(
-            "+ إضافة ملاحظة نصية مرتبطة باسم",
-            "عرض الملاحظات النصية (${textNotes.size})"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("الملاحظات النصية")
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> showAddOrEditTextNoteDialog(existing = null, defaultName = preselectedName)
-                    1 -> showTextNotesListDialog(filterName = preselectedName)
+    private fun showNotesHubDialog(preselectedName: String = "") {
+        ensureDeviceContactsLoadedIfPermitted()
+        val unified = buildUnifiedNotesList(preselectedName)
+        val header = if (preselectedName.isNotBlank()) {
+            "ملاحظات (نصوص وصور): $preselectedName"
+        } else {
+            "الملاحظات (نصوص وصور في مكان واحد) (${unified.size})"
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 20, 32, 12)
+        }
+
+        val btnAddText = Button(this).apply {
+            text = "+ إضافة ملاحظة نصية"
+            setOnClickListener {
+                showAddOrEditTextNoteDialog(existing = null, defaultName = preselectedName)
+            }
+        }
+        val btnAddImg = Button(this).apply {
+            text = "+ إضافة ملاحظة صورة (عرض واختيار اسم)"
+            setOnClickListener {
+                showAddOrEditImageNoteDialog(existing = null, defaultName = preselectedName)
+            }
+        }
+
+        box.addView(btnAddText)
+        box.addView(btnAddImg)
+
+        if (unified.isEmpty()) {
+            box.addView(TextView(this).apply {
+                text = "لا توجد ملاحظات نصية أو صور محفوظة بعد."
+                setPadding(8, 16, 8, 8)
+            })
+        } else {
+            val lv = ListView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    600
+                )
+                adapter = ArrayAdapter(
+                    this@MainActivity,
+                    android.R.layout.simple_list_item_1,
+                    unified.map { it.summaryText }
+                )
+            }
+            box.addView(lv)
+
+            val dialog = AlertDialog.Builder(this)
+                .setTitle(header)
+                .setView(box)
+                .setNegativeButton("إغلاق", null)
+                .create()
+
+            lv.setOnItemClickListener { _, _, position, _ ->
+                if (position in unified.indices) {
+                    val chosen = unified[position]
+                    dialog.dismiss()
+                    if (chosen.isImage && chosen.imageItem != null) {
+                        showSingleImageNoteDialog(chosen.imageItem)
+                    } else if (!chosen.isImage && chosen.textItem != null) {
+                        val tItem = chosen.textItem
+                        AlertDialog.Builder(this)
+                            .setTitle(tItem.contactName)
+                            .setMessage("${tItem.noteText}\n\n${tItem.createdAt}")
+                            .setPositiveButton("تعديل") { _, _ ->
+                                showAddOrEditTextNoteDialog(existing = tItem)
+                            }
+                            .setNegativeButton("حذف") { _, _ ->
+                                textNotes.removeAll { it.id == tItem.id }
+                                saveNotesData()
+                                showNotesHubDialog(preselectedName)
+                            }
+                            .setNeutralButton("إغلاق", null)
+                            .show()
+                    }
                 }
             }
+            dialog.show()
+            return
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle(header)
+            .setView(box)
+            .setNegativeButton("إغلاق", null)
             .show()
     }
 
@@ -793,57 +908,10 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 saveNotesData()
+                adapter.notifyDataSetChanged()
                 Toast.makeText(this, "تم حفظ الملاحظة النصية لـ: $targetName", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("إلغاء", null)
-            .show()
-    }
-
-    private fun showTextNotesListDialog(filterName: String = "") {
-        val list = if (filterName.isNotBlank()) {
-            textNotes.filter { it.contactName.equals(filterName.trim(), ignoreCase = true) }
-        } else {
-            textNotes.toList()
-        }
-        if (list.isEmpty()) {
-            Toast.makeText(this, "لا توجد ملاحظات نصية", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val labels = list.map { "${it.contactName} (${it.createdAt})\n${it.noteText}" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("الملاحظات النصية (${list.size})")
-            .setItems(labels) { _, which ->
-                val item = list[which]
-                AlertDialog.Builder(this)
-                    .setTitle(item.contactName)
-                    .setMessage(item.noteText)
-                    .setPositiveButton("تعديل") { _, _ ->
-                        showAddOrEditTextNoteDialog(existing = item)
-                    }
-                    .setNegativeButton("حذف") { _, _ ->
-                        textNotes.removeAll { it.id == item.id }
-                        saveNotesData()
-                    }
-                    .setNeutralButton("إغلاق", null)
-                    .show()
-            }
-            .setNegativeButton("إغلاق", null)
-            .show()
-    }
-
-    private fun showImageNotesSectionDialog(preselectedName: String = "") {
-        val actions = arrayOf(
-            "+ اختيار وعرض صورة ثم ربطها بالاسم المطلوب",
-            "عرض الصور المحفوظة حسب الاسم (${imageNotes.size})"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("ملاحظات الصور")
-            .setItems(actions) { _, which ->
-                when (which) {
-                    0 -> showAddOrEditImageNoteDialog(existing = null, defaultName = preselectedName)
-                    1 -> showImageNotesListDialog(filterName = preselectedName)
-                }
-            }
             .show()
     }
 
@@ -949,6 +1017,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 saveNotesData()
                 clearDraftImageNote()
+                adapter.notifyDataSetChanged()
                 Toast.makeText(this, "تم حفظ الصورة لـ: $chosenName", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("إلغاء") { _, _ ->
@@ -962,31 +1031,6 @@ class MainActivity : AppCompatActivity() {
         draftImageNoteUri = null
         draftImageNotePreview = null
         draftImageNoteStatus = null
-    }
-
-    private fun showImageNotesListDialog(filterName: String = "") {
-        val list = if (filterName.isNotBlank()) {
-            imageNotes.filter { it.contactName.equals(filterName.trim(), ignoreCase = true) }
-        } else {
-            imageNotes.toList()
-        }
-        if (list.isEmpty()) {
-            Toast.makeText(this, "لا توجد صور محفوظة", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val labels = list.map { n ->
-            val capPart = if (n.caption.isNotBlank()) " — ${n.caption}" else ""
-            "صورة: ${n.contactName} (${n.createdAt})$capPart"
-        }.toTypedArray()
-
-        AlertDialog.Builder(this)
-            .setTitle("صور الملاحظات (${list.size})")
-            .setItems(labels) { _, which ->
-                val item = list[which]
-                showSingleImageNoteDialog(item)
-            }
-            .setNegativeButton("إغلاق", null)
-            .show()
     }
 
     private fun showSingleImageNoteDialog(item: ImageNoteItem) {
@@ -1033,6 +1077,7 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                 }
                 saveNotesData()
+                adapter.notifyDataSetChanged()
             }
             .setNeutralButton("إغلاق", null)
             .show()
@@ -1071,20 +1116,26 @@ class MainActivity : AppCompatActivity() {
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            updateStats()
-                            refreshPendingButtonText()
-                            if (pendingOfflineQueue.isNotEmpty() && !netPromptShown && hasWindowFocus()) {
-                                promptSendPendingOffline()
+                            try {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                updateStats()
+                                refreshPendingButtonText()
+                                if (pendingOfflineQueue.isNotEmpty() && !netPromptShown && hasWindowFocus()) {
+                                    promptSendPendingOffline()
+                                }
+                            } catch (_: Exception) {
                             }
                         }
                     }
 
                     override fun onLost(network: Network) {
                         runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            netPromptShown = false
-                            updateStats()
+                            try {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                netPromptShown = false
+                                updateStats()
+                            } catch (_: Exception) {
+                            }
                         }
                     }
                 }
@@ -1152,6 +1203,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun removePendingItemById(id: String) {
+        pendingOfflineQueue.removeAll { it.id == id }
+        savePendingOfflineQueue()
+        updateStats()
+    }
+
     private fun refreshPendingButtonText() {
         btnPendingNet?.text = "بانتظار النت (${pendingOfflineQueue.size})"
     }
@@ -1163,7 +1220,7 @@ class MainActivity : AppCompatActivity() {
         try {
             AlertDialog.Builder(this)
                 .setTitle("عاد الاتصال بالإنترنت")
-                .setMessage("لديك $count رسالة/جهة مسجلة أثناء انقطاع النت. هل تريد مراجعتها أو إرسالها الآن؟")
+                .setMessage("لديك $count رسالة/جهة مسجلة أثناء انقطاع النت. هل تريد إرسالها الآن؟")
                 .setPositiveButton("إرسال الآن") { _, _ ->
                     netPromptShown = false
                     sendPendingOfflineQueue()
@@ -1183,13 +1240,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val first = pendingOfflineQueue.first()
-        pendingOfflineQueue.removeAt(0)
-        savePendingOfflineQueue()
+        removePendingItemById(first.id)
         dispatchToWhatsAppDirect(
             contactName = first.contactName,
             phone = first.phone,
             messageText = first.messageText,
-            allowImage = false
+            allowImage = false,
+            recordIfOffline = false
         )
     }
 
@@ -1206,17 +1263,19 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("محفوظة بانتظار الإنترنت (${pendingOfflineQueue.size})")
             .setItems(labels) { _, which ->
-                val p = pendingOfflineQueue[which]
-                pendingOfflineQueue.removeAt(which)
-                savePendingOfflineQueue()
-                dispatchToWhatsAppDirect(
-                    contactName = p.contactName,
-                    phone = p.phone,
-                    messageText = p.messageText,
-                    allowImage = false
-                )
+                if (which in pendingOfflineQueue.indices) {
+                    val p = pendingOfflineQueue[which]
+                    removePendingItemById(p.id)
+                    dispatchToWhatsAppDirect(
+                        contactName = p.contactName,
+                        phone = p.phone,
+                        messageText = p.messageText,
+                        allowImage = false,
+                        recordIfOffline = false
+                    )
+                }
             }
-            .setPositiveButton("إرسال الأولى الآن") { _, _ ->
+            .setPositiveButton("إرسال الأولى وإزالتها") { _, _ ->
                 sendPendingOfflineQueue()
             }
             .setNegativeButton("إغلاق", null)
@@ -1321,32 +1380,37 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleSystemAlarm(item: ScheduledMessageItem) {
         if (!item.isActive) return
-        val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-
-        val cal = Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, item.hourOfDay)
-            set(Calendar.MINUTE, item.minute)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-            if (timeInMillis <= System.currentTimeMillis()) {
-                add(Calendar.DAY_OF_YEAR, 1)
-            }
-        }
-
-        val intent = Intent(this, ScheduleAlarmReceiver::class.java).apply {
-            putExtra("extra_title", "رسالة مجدولة: ${item.contactName}")
-            putExtra("extra_body", "${item.timeFormatted} • ${item.repeat}")
-        }
-
-        val reqCode = (item.id.hashCode() and 0x7fffffff)
-        val pendingIntent = PendingIntent.getBroadcast(
-            this,
-            reqCode,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT
-        )
-
         try {
+            val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+
+            val cal = Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, item.hourOfDay)
+                set(Calendar.MINUTE, item.minute)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+                if (timeInMillis <= System.currentTimeMillis()) {
+                    add(Calendar.DAY_OF_YEAR, 1)
+                }
+            }
+
+            val intent = Intent(this, ScheduleAlarmReceiver::class.java).apply {
+                putExtra("extra_title", "رسالة مجدولة: ${item.contactName}")
+                putExtra("extra_body", "${item.timeFormatted} • ${item.repeat}")
+            }
+
+            val reqCode = (item.id.hashCode() and 0x7fffffff)
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                this,
+                reqCode,
+                intent,
+                flags
+            )
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 alarmManager.setAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
@@ -1361,47 +1425,55 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun executeScheduledItem(item: ScheduledMessageItem) {
-        if (item.repeat == "مرة واحدة") {
-            item.isActive = false
-        }
-        saveMessageSchedules()
-        if (item.isActive) {
-            scheduleSystemAlarm(item)
-        }
-        refreshScheduleButtonText()
-        updateStats()
+        try {
+            if (item.repeat == "مرة واحدة") {
+                item.isActive = false
+            }
+            saveMessageSchedules()
+            if (item.isActive) {
+                scheduleSystemAlarm(item)
+            }
+            refreshScheduleButtonText()
+            updateStats()
 
-        dispatchToWhatsAppDirect(
-            contactName = item.contactName,
-            phone = item.phone,
-            messageText = item.messageText,
-            allowImage = false
-        )
+            dispatchToWhatsAppDirect(
+                contactName = item.contactName,
+                phone = item.phone,
+                messageText = item.messageText,
+                allowImage = false,
+                recordIfOffline = true
+            )
+        } catch (e: Exception) {
+            Toast.makeText(this, "تعذر إرسال المجدولة: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun checkDueSchedulesOnOpen() {
-        val nowCal = Calendar.getInstance()
-        val nowMinutes = nowCal.get(Calendar.HOUR_OF_DAY) * 60 + nowCal.get(Calendar.MINUTE)
-        val todayAr = currentDayArabic()
+        try {
+            val nowCal = Calendar.getInstance()
+            val nowMinutes = nowCal.get(Calendar.HOUR_OF_DAY) * 60 + nowCal.get(Calendar.MINUTE)
+            val todayAr = currentDayArabic()
 
-        val dueItems = messageSchedules.filter { sched ->
-            if (!sched.isActive) return@filter false
-            val dayMatches = sched.day == "الكل" || sched.day == todayAr || sched.repeat == "يومي"
-            val schedMinutes = sched.hourOfDay * 60 + sched.minute
-            dayMatches && schedMinutes <= nowMinutes
-        }
+            val dueItems = messageSchedules.filter { sched ->
+                if (!sched.isActive) return@filter false
+                val dayMatches = sched.day == "الكل" || sched.day == todayAr || sched.repeat == "يومي"
+                val schedMinutes = sched.hourOfDay * 60 + sched.minute
+                dayMatches && schedMinutes <= nowMinutes
+            }
 
-        if (dueItems.isNotEmpty() && !isFinishing) {
-            val firstDue = dueItems.first()
-            val msgPreview = if (firstDue.messageText.isNotBlank()) "\nالرسالة: ${firstDue.messageText}" else ""
-            AlertDialog.Builder(this)
-                .setTitle("رسالة مجدولة مستحقة")
-                .setMessage("الجهة: ${firstDue.contactName}\nالوقت: ${firstDue.timeFormatted} • ${firstDue.repeat}$msgPreview\n\nسيتم فتح محادثة الشخص في واتساب حتى لو كان الإنترنت مغلقاً.")
-                .setPositiveButton("فتح وإرسال الآن") { _, _ ->
-                    executeScheduledItem(firstDue)
-                }
-                .setNegativeButton("لاحقاً", null)
-                .show()
+            if (dueItems.isNotEmpty() && !isFinishing) {
+                val firstDue = dueItems.first()
+                val msgPreview = if (firstDue.messageText.isNotBlank()) "\nالرسالة: ${firstDue.messageText}" else ""
+                AlertDialog.Builder(this)
+                    .setTitle("رسالة مجدولة مستحقة")
+                    .setMessage("الجهة: ${firstDue.contactName}\nالوقت: ${firstDue.timeFormatted} • ${firstDue.repeat}$msgPreview\n\nسيتم فتح محادثة الشخص في واتساب.")
+                    .setPositiveButton("فتح وإرسال الآن") { _, _ ->
+                        executeScheduledItem(firstDue)
+                    }
+                    .setNegativeButton("لاحقاً", null)
+                    .show()
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -1673,11 +1745,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSchedulesManagerDialog() {
         val actions = arrayOf(
-            "+ إضافة رسالة مجدولة جديدة (وقت + يوم + تكرار)",
+            "+ جدولة رسالة من جهات الاتصال المحفوظة (${allContacts.size})",
             "عرض / تعديل / إرسال الرسائل المجدولة (${messageSchedules.size})"
         )
         AlertDialog.Builder(this)
-            .setTitle("جدولة الرسائل")
+            .setTitle("جدولة الرسائل وجهات الاتصال")
             .setItems(actions) { _, which ->
                 when (which) {
                     0 -> showAddScheduleDialog()
@@ -1688,194 +1760,209 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAddScheduleDialog() {
-        ensureDeviceContactsLoadedIfPermitted()
+        try {
+            ensureDeviceContactsLoadedIfPermitted()
 
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 24, 40, 12)
-        }
-
-        val etName = EditText(this).apply {
-            hint = "اسم الجهة"
-        }
-        val etPhone = EditText(this).apply {
-            hint = "رقم الهاتف"
-        }
-        val etMsg = EditText(this).apply {
-            hint = "نص الرسالة المجدولة (يُتجاهل إذا أرفقت صورة)"
-            setText(etMessage.text.toString())
-        }
-
-        attachNameAndContactPicker(layout, etName, "", etPhone = etPhone)
-
-        val spDay = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
-            val idx = daysList.indexOf(currentDayArabic())
-            if (idx >= 0) setSelection(idx)
-        }
-
-        val spRepeat = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, repeatList)
-        }
-
-        val nowCal = Calendar.getInstance()
-        var pickedHour = nowCal.get(Calendar.HOUR_OF_DAY)
-        var pickedMinute = (nowCal.get(Calendar.MINUTE) + 5) % 60
-
-        val btnPickTime = Button(this).apply {
-            text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
-            setOnClickListener {
-                TimePickerDialog(
-                    this@MainActivity,
-                    { _, h, m ->
-                        pickedHour = h
-                        pickedMinute = m
-                        text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
-                    },
-                    pickedHour,
-                    pickedMinute,
-                    false
-                ).show()
+            val layout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(40, 24, 40, 12)
             }
-        }
 
-        layout.addView(etPhone)
-        layout.addView(etMsg)
-        layout.addView(TextView(this).apply { text = "اليوم:" })
-        layout.addView(spDay)
-        layout.addView(TextView(this).apply { text = "التكرار:" })
-        layout.addView(spRepeat)
-        layout.addView(btnPickTime)
+            val etName = EditText(this).apply {
+                hint = "اسم الجهة"
+            }
+            val etPhone = EditText(this).apply {
+                hint = "رقم الهاتف"
+            }
+            val etMsg = EditText(this).apply {
+                hint = "نص الرسالة المجدولة (يُتجاهل إذا أرفقت صورة)"
+                setText(etMessage.text.toString())
+            }
 
-        AlertDialog.Builder(this)
-            .setTitle("إضافة رسالة مجدولة")
-            .setView(layout)
-            .setPositiveButton("حفظ الجدول") { _, _ ->
-                val name = etName.text.toString().trim().ifEmpty { "جهة مجدولة" }
-                val phone = WhatsAppShareHelper.formatPhone(
-                    etPhone.text.toString(),
-                    etCountryCode.text.toString().ifBlank { "967" }
-                )
-                if (phone.isEmpty()) {
-                    Toast.makeText(this, "أدخل رقم الهاتف أولاً", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+            attachNameAndContactPicker(layout, etName, "", etPhone = etPhone)
+
+            val spDay = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
+                val idx = daysList.indexOf(currentDayArabic())
+                if (idx >= 0) setSelection(idx)
+            }
+
+            val spRepeat = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, repeatList)
+            }
+
+            val nowCal = Calendar.getInstance()
+            var pickedHour = nowCal.get(Calendar.HOUR_OF_DAY)
+            var pickedMinute = (nowCal.get(Calendar.MINUTE) + 5) % 60
+
+            val btnPickTime = Button(this).apply {
+                text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
+                setOnClickListener {
+                    TimePickerDialog(
+                        this@MainActivity,
+                        { _, h, m ->
+                            pickedHour = h
+                            pickedMinute = m
+                            text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
+                        },
+                        pickedHour,
+                        pickedMinute,
+                        false
+                    ).show()
                 }
-                val item = ScheduledMessageItem(
-                    id = System.currentTimeMillis().toString(),
-                    contactName = name,
-                    phone = phone,
-                    messageText = etMsg.text.toString(),
-                    day = spDay.selectedItem?.toString() ?: "الكل",
-                    timeFormatted = formatHourMinute(pickedHour, pickedMinute),
-                    hourOfDay = pickedHour,
-                    minute = pickedMinute,
-                    repeat = spRepeat.selectedItem?.toString() ?: "مرة واحدة",
-                    isActive = true
-                )
-                messageSchedules.add(item)
-                saveMessageSchedules()
-                scheduleSystemAlarm(item)
-                refreshScheduleButtonText()
-                Toast.makeText(this, "تمت جدولة الرسالة (${item.day} • ${item.timeFormatted})", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("إلغاء", null)
-            .show()
+
+            layout.addView(etPhone)
+            layout.addView(etMsg)
+            layout.addView(TextView(this).apply { text = "اليوم:" })
+            layout.addView(spDay)
+            layout.addView(TextView(this).apply { text = "التكرار:" })
+            layout.addView(spRepeat)
+            layout.addView(btnPickTime)
+
+            AlertDialog.Builder(this)
+                .setTitle("جدولة رسالة من جهات الاتصال")
+                .setView(layout)
+                .setPositiveButton("حفظ الجدول") { _, _ ->
+                    try {
+                        val name = etName.text.toString().trim().ifEmpty { "جهة مجدولة" }
+                        val phone = WhatsAppShareHelper.formatPhone(
+                            etPhone.text.toString(),
+                            etCountryCode.text.toString().ifBlank { "967" }
+                        )
+                        if (phone.isEmpty()) {
+                            Toast.makeText(this, "اختر جهة اتصال أو أدخل رقم الهاتف أولاً", Toast.LENGTH_SHORT).show()
+                            return@setPositiveButton
+                        }
+                        val item = ScheduledMessageItem(
+                            id = System.currentTimeMillis().toString(),
+                            contactName = name,
+                            phone = phone,
+                            messageText = etMsg.text.toString(),
+                            day = spDay.selectedItem?.toString() ?: "الكل",
+                            timeFormatted = formatHourMinute(pickedHour, pickedMinute),
+                            hourOfDay = pickedHour,
+                            minute = pickedMinute,
+                            repeat = spRepeat.selectedItem?.toString() ?: "مرة واحدة",
+                            isActive = true
+                        )
+                        messageSchedules.add(item)
+                        saveMessageSchedules()
+                        scheduleSystemAlarm(item)
+                        refreshScheduleButtonText()
+                        updateStats()
+                        Toast.makeText(this, "تمت جدولة الرسالة لـ $name (${item.day} • ${item.timeFormatted})", Toast.LENGTH_SHORT).show()
+                    } catch (ex: Exception) {
+                        Toast.makeText(this, "خطأ أثناء حفظ الجدول: ${ex.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("إلغاء", null)
+                .show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "تعذر فتح نافذة الجدولة: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showEditScheduleDialog(item: ScheduledMessageItem, index: Int) {
-        ensureDeviceContactsLoadedIfPermitted()
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(40, 24, 40, 12)
-        }
-
-        val etName = EditText(this).apply {
-            hint = "اسم الجهة"
-            setText(item.contactName)
-        }
-        val etPhone = EditText(this).apply {
-            hint = "رقم الهاتف"
-            setText(item.phone)
-        }
-        val etMsg = EditText(this).apply {
-            hint = "محتوى الرسالة المجدولة"
-            setText(item.messageText)
-            minLines = 2
-        }
-
-        attachNameAndContactPicker(layout, etName, item.contactName, etPhone = etPhone)
-
-        val spDay = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
-            val idx = daysList.indexOf(item.day)
-            if (idx >= 0) setSelection(idx)
-        }
-
-        val spRepeat = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, repeatList)
-            val idx = repeatList.indexOf(item.repeat)
-            if (idx >= 0) setSelection(idx)
-        }
-
-        var pickedHour = item.hourOfDay
-        var pickedMinute = item.minute
-
-        val btnPickTime = Button(this).apply {
-            text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
-            setOnClickListener {
-                TimePickerDialog(
-                    this@MainActivity,
-                    { _, h, m ->
-                        pickedHour = h
-                        pickedMinute = m
-                        text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
-                    },
-                    pickedHour,
-                    pickedMinute,
-                    false
-                ).show()
+        try {
+            ensureDeviceContactsLoadedIfPermitted()
+            val layout = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(40, 24, 40, 12)
             }
-        }
 
-        layout.addView(etPhone)
-        layout.addView(TextView(this).apply { text = "محتوى الرسالة:" })
-        layout.addView(etMsg)
-        layout.addView(TextView(this).apply { text = "اليوم:" })
-        layout.addView(spDay)
-        layout.addView(TextView(this).apply { text = "التكرار:" })
-        layout.addView(spRepeat)
-        layout.addView(btnPickTime)
+            val etName = EditText(this).apply {
+                hint = "اسم الجهة"
+                setText(item.contactName)
+            }
+            val etPhone = EditText(this).apply {
+                hint = "رقم الهاتف"
+                setText(item.phone)
+            }
+            val etMsg = EditText(this).apply {
+                hint = "محتوى الرسالة المجدولة"
+                setText(item.messageText)
+                minLines = 2
+            }
 
-        AlertDialog.Builder(this)
-            .setTitle("تعديل الرسالة المجدولة")
-            .setView(layout)
-            .setPositiveButton("حفظ التعديل") { _, _ ->
-                val newName = etName.text.toString().trim().ifEmpty { item.contactName }
-                val newPhone = WhatsAppShareHelper.formatPhone(
-                    etPhone.text.toString(),
-                    etCountryCode.text.toString().ifBlank { "967" }
-                ).ifEmpty { item.phone }
-                val updated = item.copy(
-                    contactName = newName,
-                    phone = newPhone,
-                    messageText = etMsg.text.toString(),
-                    day = spDay.selectedItem?.toString() ?: item.day,
-                    repeat = spRepeat.selectedItem?.toString() ?: item.repeat,
-                    hourOfDay = pickedHour,
-                    minute = pickedMinute,
-                    timeFormatted = formatHourMinute(pickedHour, pickedMinute),
-                    isActive = true
-                )
-                if (index in messageSchedules.indices) {
-                    messageSchedules[index] = updated
+            attachNameAndContactPicker(layout, etName, item.contactName, etPhone = etPhone)
+
+            val spDay = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, daysList)
+                val idx = daysList.indexOf(item.day)
+                if (idx >= 0) setSelection(idx)
+            }
+
+            val spRepeat = Spinner(this).apply {
+                adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, repeatList)
+                val idx = repeatList.indexOf(item.repeat)
+                if (idx >= 0) setSelection(idx)
+            }
+
+            var pickedHour = item.hourOfDay
+            var pickedMinute = item.minute
+
+            val btnPickTime = Button(this).apply {
+                text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
+                setOnClickListener {
+                    TimePickerDialog(
+                        this@MainActivity,
+                        { _, h, m ->
+                            pickedHour = h
+                            pickedMinute = m
+                            text = "اختيار الوقت: ${formatHourMinute(pickedHour, pickedMinute)}"
+                        },
+                        pickedHour,
+                        pickedMinute,
+                        false
+                    ).show()
                 }
-                saveMessageSchedules()
-                scheduleSystemAlarm(updated)
-                refreshScheduleButtonText()
-                Toast.makeText(this, "تم تحديث الرسالة المجدولة", Toast.LENGTH_SHORT).show()
             }
-            .setNegativeButton("إلغاء", null)
-            .show()
+
+            layout.addView(etPhone)
+            layout.addView(TextView(this).apply { text = "محتوى الرسالة:" })
+            layout.addView(etMsg)
+            layout.addView(TextView(this).apply { text = "اليوم:" })
+            layout.addView(spDay)
+            layout.addView(TextView(this).apply { text = "التكرار:" })
+            layout.addView(spRepeat)
+            layout.addView(btnPickTime)
+
+            AlertDialog.Builder(this)
+                .setTitle("تعديل الرسالة المجدولة")
+                .setView(layout)
+                .setPositiveButton("حفظ التعديل") { _, _ ->
+                    try {
+                        val newName = etName.text.toString().trim().ifEmpty { item.contactName }
+                        val newPhone = WhatsAppShareHelper.formatPhone(
+                            etPhone.text.toString(),
+                            etCountryCode.text.toString().ifBlank { "967" }
+                        ).ifEmpty { item.phone }
+                        val updated = item.copy(
+                            contactName = newName,
+                            phone = newPhone,
+                            messageText = etMsg.text.toString(),
+                            day = spDay.selectedItem?.toString() ?: item.day,
+                            repeat = spRepeat.selectedItem?.toString() ?: item.repeat,
+                            hourOfDay = pickedHour,
+                            minute = pickedMinute,
+                            timeFormatted = formatHourMinute(pickedHour, pickedMinute),
+                            isActive = true
+                        )
+                        if (index in messageSchedules.indices) {
+                            messageSchedules[index] = updated
+                        }
+                        saveMessageSchedules()
+                        scheduleSystemAlarm(updated)
+                        refreshScheduleButtonText()
+                        Toast.makeText(this, "تم تحديث الرسالة المجدولة", Toast.LENGTH_SHORT).show()
+                    } catch (_: Exception) {
+                    }
+                }
+                .setNegativeButton("إلغاء", null)
+                .show()
+        } catch (_: Exception) {
+        }
     }
 
     private fun showScheduledListDialog() {
@@ -1892,10 +1979,11 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("الرسائل المجدولة (اضغط لتعديل أو إرسال)")
             .setItems(labels) { _, which ->
+                if (which !in messageSchedules.indices) return@setItems
                 val target = messageSchedules[which]
                 val opts = arrayOf(
                     "تعديل الرسالة والوقت",
-                    "إرسال الآن إلى واتساب (حتى بلا نت)",
+                    "إرسال الآن إلى واتساب",
                     if (target.isActive) "إيقاف التفعيل" else "تفعيل الجدول",
                     "حذف من الجدول"
                 )
@@ -1928,42 +2016,43 @@ class MainActivity : AppCompatActivity() {
         contactName: String,
         phone: String,
         messageText: String,
-        allowImage: Boolean
+        allowImage: Boolean,
+        recordIfOffline: Boolean = true
     ) {
-        if (!isInternetConnected()) {
-            enqueuePendingOffline(contactName, phone, messageText)
-        }
-
-        val tempContact = ContactItem(
-            id = System.currentTimeMillis().toString(),
-            name = contactName,
-            phone = phone,
-            category = "مجدول",
-            isSent = true
-        )
-
-        val hasImage = allowImage && selectedImageUri != null
-        val textToSend = if (hasImage) "" else messageText
-
-        if (hasImage && selectedImageUri != null) {
-            try {
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "image/*"
-                    putExtra(Intent.EXTRA_STREAM, selectedImageUri)
-                    val cleanDigits = phone.filter { it.isDigit() }
-                    if (cleanDigits.isNotEmpty()) {
-                        putExtra("jid", "$cleanDigits@s.whatsapp.net")
-                    }
-                    setPackage(if (cbBusiness.isChecked) "com.whatsapp.w4b" else "com.whatsapp")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                }
-                startActivity(shareIntent)
-                return
-            } catch (_: Exception) {
-            }
-        }
-
         try {
+            if (recordIfOffline && !isInternetConnected()) {
+                enqueuePendingOffline(contactName, phone, messageText)
+            }
+
+            val tempContact = ContactItem(
+                id = System.currentTimeMillis().toString(),
+                name = contactName,
+                phone = phone,
+                category = "مجدول",
+                isSent = true
+            )
+
+            val hasImage = allowImage && selectedImageUri != null
+            val textToSend = if (hasImage) "" else messageText
+
+            if (hasImage && selectedImageUri != null) {
+                try {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "image/*"
+                        putExtra(Intent.EXTRA_STREAM, selectedImageUri)
+                        val cleanDigits = phone.filter { it.isDigit() }
+                        if (cleanDigits.isNotEmpty()) {
+                            putExtra("jid", "$cleanDigits@s.whatsapp.net")
+                        }
+                        setPackage(if (cbBusiness.isChecked) "com.whatsapp.w4b" else "com.whatsapp")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(shareIntent)
+                    return
+                } catch (_: Exception) {
+                }
+            }
+
             WhatsAppShareHelper.sendToContact(
                 context = this,
                 contact = tempContact,
@@ -1996,27 +2085,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sendSingleContact(contact: ContactItem) {
-        val meta = getMetaFor(contact.id)
-        meta.scheduledTime = currentTimeString()
-        if (meta.day == "الكل") {
-            meta.day = currentDayArabic()
+        try {
+            val meta = getMetaFor(contact.id)
+            meta.scheduledTime = currentTimeString()
+            if (meta.day == "الكل") {
+                meta.day = currentDayArabic()
+            }
+            saveScheduleMeta(contact.id, meta)
+
+            val hasImage = selectedImageUri != null
+            val textToSend = if (hasImage) "" else etMessage.text.toString()
+
+            contact.isSent = true
+            LocalStorageHelper.saveContacts(this, allContacts)
+            adapter.notifyDataSetChanged()
+            updateStats()
+
+            dispatchToWhatsAppDirect(
+                contactName = contact.name,
+                phone = contact.phone,
+                messageText = textToSend,
+                allowImage = true,
+                recordIfOffline = true
+            )
+        } catch (_: Exception) {
+            Toast.makeText(this, "تعذر إرسال الرسالة لـ ${contact.name}", Toast.LENGTH_SHORT).show()
         }
-        saveScheduleMeta(contact.id, meta)
-
-        val hasImage = selectedImageUri != null
-        val textToSend = if (hasImage) "" else etMessage.text.toString()
-
-        contact.isSent = true
-        LocalStorageHelper.saveContacts(this, allContacts)
-        adapter.notifyDataSetChanged()
-        updateStats()
-
-        dispatchToWhatsAppDirect(
-            contactName = contact.name,
-            phone = contact.phone,
-            messageText = textToSend,
-            allowImage = true
-        )
     }
 
     private fun openAddContactWithDeviceSuggestions() {
