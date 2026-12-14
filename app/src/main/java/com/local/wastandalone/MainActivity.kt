@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -171,6 +172,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rvContacts: RecyclerView
     private lateinit var tvStats: TextView
 
+    private var tvBrandTitle: TextView? = null
     private var btnSearchSuggest: Button? = null
     private var spDayFilter: Spinner? = null
     private var btnDarkMode: Button? = null
@@ -357,6 +359,30 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
         super.onDestroy()
+    }
+
+    private fun styleBrandTitleView(tv: TextView) {
+        tvBrandTitle = tv
+        tv.text = "عماد فيصل"
+        tv.textSize = 22f
+        tv.typeface = Typeface.create("serif", Typeface.BOLD)
+        tv.letterSpacing = 0.04f
+        tv.setPadding(6, 8, 6, 8)
+    }
+
+    private fun findAndStyleBrandTitle(view: View) {
+        if (view is TextView && view !is EditText && view !is Button && view !is CheckBox) {
+            val normalized = view.text?.toString()?.replace(" ", "")?.trim().orEmpty()
+            if (normalized.contains("إرسالواتس") || normalized.contains("ارسالواتس") || normalized.contains("محليمستقل")) {
+                styleBrandTitleView(view)
+                return
+            }
+        }
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                findAndStyleBrandTitle(view.getChildAt(i))
+            }
+        }
     }
 
     private fun ensureDeviceContactsLoadedIfPermitted() {
@@ -1648,6 +1674,8 @@ class MainActivity : AppCompatActivity() {
         rvContacts = findViewById(R.id.rvContacts)
         tvStats = findViewById(R.id.tvStats)
 
+        findAndStyleBrandTitle(rootLayout)
+
         btnAddContact.text = "+ إضافة اسم"
         btnBackup.text = "نسخ/استيراد"
         btnSelectAll.text = "تحديد الكل"
@@ -1779,6 +1807,7 @@ class MainActivity : AppCompatActivity() {
         val btnBg = if (isDarkMode) Color.parseColor("#2A2A2A") else Color.parseColor("#E0E0E0")
 
         applyThemeRecursive(rootLayout, bgMain, surfaceBg, textPrimary, textHint, btnBg)
+        tvBrandTitle?.let { styleBrandTitleView(it) }
         adapter.notifyDataSetChanged()
     }
 
@@ -2526,7 +2555,7 @@ class MainActivity : AppCompatActivity() {
                     refreshCategories()
                     spCategory.setSelection(0)
                     applyFilter()
-                    Toast.makeText(this, "تم حفظ $name ضمن ($cat) وظهوره في القائمة", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "تم حفظ $name وظهوره في القائمة", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("إلغاء", null)
@@ -2762,23 +2791,12 @@ class MainActivity : AppCompatActivity() {
                 holder.ivThumb.visibility = View.GONE
             }
 
-            val tCount = textNotes.count { it.contactName.equals(item.name.trim(), ignoreCase = true) }
-            val iCount = imageNotes.count { it.contactName.equals(item.name.trim(), ignoreCase = true) }
-            val badgeParts = mutableListOf<String>()
-            if (tCount > 0) badgeParts.add("نص:$tCount")
-            if (iCount > 0) badgeParts.add("صور:$iCount")
-            val noteBadge = if (badgeParts.isNotEmpty()) " [${badgeParts.joinToString(" | ")}]" else ""
-            val baseName = if (item.isSent) "✓ ${item.name}" else item.name
-            holder.tvName.text = "$baseName$noteBadge"
-
-            val catText = if (item.category.isNotBlank()) " • ${item.category}" else ""
-            val timePart = if (meta.scheduledTime.isNotBlank()) " • ${meta.scheduledTime}" else ""
-            holder.tvSub.text = "${item.phone}$catText • ${meta.day} • ${meta.repeat}$timePart"
+            holder.tvName.text = if (item.isSent) "✓ ${item.name}" else item.name
+            holder.tvSub.visibility = View.GONE
 
             val textColor = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
             val btnBg = if (isDarkMode) Color.parseColor("#2A2A2A") else Color.parseColor("#E0E0E0")
             holder.tvName.setTextColor(textColor)
-            holder.tvSub.setTextColor(textColor)
             holder.cbSelect.setTextColor(textColor)
             holder.btnSend.setBackgroundColor(btnBg)
             holder.btnSend.setTextColor(textColor)
@@ -2793,7 +2811,6 @@ class MainActivity : AppCompatActivity() {
             }
             holder.itemView.setOnLongClickListener(editListener)
             holder.tvName.setOnLongClickListener(editListener)
-            holder.tvSub.setOnLongClickListener(editListener)
         }
     }
 }
