@@ -209,6 +209,7 @@ class MainActivity : AppCompatActivity() {
     private var draftImageNoteUri: Uri? = null
     private var draftImageNotePreview: ImageView? = null
     private var draftImageNoteStatus: TextView? = null
+    private var handledShareIntentHash: Int = 0
 
     private val daysList = listOf(
         "الكل", "السبت", "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة"
@@ -319,8 +320,54 @@ class MainActivity : AppCompatActivity() {
             applyThemeMode()
             checkDueSchedulesOnOpen()
             ensureDeviceContactsLoadedIfPermitted()
+            handleIncomingShareIntent(intent)
         } catch (e: Exception) {
             Toast.makeText(this, "حدث خطأ أثناء التهيئة: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(incoming: Intent?) {
+        if (incoming == null) return
+        if (incoming.action != Intent.ACTION_SEND) return
+
+        val intentFingerprint = (incoming.action.orEmpty() +
+            (incoming.type.orEmpty()) +
+            (incoming.getStringExtra(Intent.EXTRA_TEXT).orEmpty()) +
+            (incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.toString().orEmpty())).hashCode()
+
+        if (intentFingerprint != 0 && intentFingerprint == handledShareIntentHash) return
+        handledShareIntentHash = intentFingerprint
+
+        val mime = incoming.type.orEmpty()
+        val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            incoming.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+        }
+
+        if (streamUri != null && (mime.startsWith("image/") || mime.isEmpty())) {
+            val savedPath = copyUriToNotesStorage(streamUri)
+            if (savedPath.isNotEmpty()) {
+                draftImageNotePath = savedPath
+                val f = File(savedPath)
+                draftImageNoteUri = Uri.fromFile(f)
+                showAddOrEditImageNoteDialog(existing = null, defaultName = "", initialCaption = sharedText)
+            } else {
+                Toast.makeText(this, "تعذر حفظ الصورة المشاركة", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        if (sharedText.isNotEmpty()) {
+            showAddOrEditTextNoteDialog(existing = null, defaultName = "", initialNoteText = sharedText)
         }
     }
 
@@ -901,14 +948,14 @@ class MainActivity : AppCompatActivity() {
         val result = mutableListOf<UnifiedNoteEntry>()
         imageNotes.forEach { img ->
             if (filterName.isBlank() || img.contactName.equals(filterName.trim(), ignoreCase = true)) {
-                val capPart = if (img.caption.isNotBlank()) " — ${img.caption}" else ""
+                val noteBody = img.caption.ifBlank { "صورة" }
                 result.add(
                     UnifiedNoteEntry(
                         isImage = true,
                         id = img.id,
                         contactName = img.contactName,
                         createdAt = img.createdAt,
-                        summaryText = "[صورة] ${img.contactName} (${img.createdAt})$capPart",
+                        summaryText = "${img.contactName}\n$noteBody",
                         imageItem = img
                     )
                 )
@@ -922,7 +969,7 @@ class MainActivity : AppCompatActivity() {
                         id = txt.id,
                         contactName = txt.contactName,
                         createdAt = txt.createdAt,
-                        summaryText = "[نص] ${txt.contactName} (${txt.createdAt})\n${txt.noteText}",
+                        summaryText = "${txt.contactName}\n${txt.noteText}",
                         textItem = txt
                     )
                 )
@@ -935,9 +982,9 @@ class MainActivity : AppCompatActivity() {
         ensureDeviceContactsLoadedIfPermitted()
         val unified = buildUnifiedNotesList(preselectedName)
         val header = if (preselectedName.isNotBlank()) {
-            "ملاحظات (نصوص وصور): $preselectedName"
+            "ملاحظات: $preselectedName"
         } else {
-            "الملاحظات (نصوص وصور في مكان واحد) (${unified.size})"
+            "الملاحظات (${unified.size})"
         }
 
         val box = LinearLayout(this).apply {
@@ -963,7 +1010,7 @@ class MainActivity : AppCompatActivity() {
 
         if (unified.isEmpty()) {
             box.addView(TextView(this).apply {
-                text = "لا توجد ملاحظات نصية أو صور محفوظة بعد."
+                text = "لا توجد ملاحظات محفوظة بعد."
                 setPadding(8, 16, 8, 8)
             })
         } else {
@@ -996,7 +1043,7 @@ class MainActivity : AppCompatActivity() {
                         val tItem = chosen.textItem
                         AlertDialog.Builder(this)
                             .setTitle(tItem.contactName)
-                            .setMessage("${tItem.noteText}\n\n${tItem.createdAt}")
+                            .setMessage(tItem.noteText)
                             .setPositiveButton("تعديل") { _, _ ->
                                 showAddOrEditTextNoteDialog(existing = tItem)
                             }
@@ -1021,9 +1068,14 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showAddOrEditTextNoteDialog(existing: TextNoteItem?, defaultName: String = "") {
+    private fun showAddOrEditTextNoteDialog(
+        existing: TextNoteItem?,
+        defaultName: String = "",
+        initialNoteText: String = ""
+    ) {
         ensureDeviceContactsLoadedIfPermitted()
         val initName = existing?.contactName ?: defaultName
+        val initBody = existing?.noteText ?: initialNoteText
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1040,7 +1092,7 @@ class MainActivity : AppCompatActivity() {
         val etText = EditText(this).apply {
             hint = "اكتب الملاحظة النصية هنا..."
             minLines = 3
-            setText(existing?.noteText.orEmpty())
+            setText(initBody)
         }
         layout.addView(etText)
 
@@ -1072,22 +1124,32 @@ class MainActivity : AppCompatActivity() {
                 }
                 saveNotesData()
                 adapter.notifyDataSetChanged()
-                Toast.makeText(this, "تم حفظ الملاحظة النصية لـ: $targetName", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "تم حفظ الملاحظة لـ: $targetName", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("إلغاء", null)
             .show()
     }
 
-    private fun showAddOrEditImageNoteDialog(existing: ImageNoteItem?, defaultName: String = "") {
+    private fun showAddOrEditImageNoteDialog(
+        existing: ImageNoteItem?,
+        defaultName: String = "",
+        initialCaption: String = ""
+    ) {
         ensureDeviceContactsLoadedIfPermitted()
-        draftImageNotePath = existing?.imagePath.orEmpty()
-        draftImageNoteUri = if (draftImageNotePath.isNotBlank() && File(draftImageNotePath).exists()) {
-            Uri.fromFile(File(draftImageNotePath))
-        } else {
-            null
+        if (existing != null) {
+            draftImageNotePath = existing.imagePath
+            draftImageNoteUri = if (draftImageNotePath.isNotBlank() && File(draftImageNotePath).exists()) {
+                Uri.fromFile(File(draftImageNotePath))
+            } else {
+                null
+            }
+        } else if (draftImageNotePath.isBlank() || !File(draftImageNotePath).exists()) {
+            draftImageNotePath = ""
+            draftImageNoteUri = null
         }
 
         val initName = existing?.contactName ?: defaultName
+        val initCaption = existing?.caption ?: initialCaption
 
         val scroll = ScrollView(this)
         val layout = LinearLayout(this).apply {
@@ -1131,8 +1193,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val etCaption = EditText(this).apply {
-            hint = "وصف قصير للصورة (اختياري)"
-            setText(existing?.caption.orEmpty())
+            hint = "الملاحظة أو الوصف (اختياري)"
+            setText(initCaption)
         }
 
         layout.addView(btnSelectPhoto)
@@ -1202,15 +1264,10 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 24, 40, 12)
         }
+        val bodyText = if (item.caption.isNotBlank()) "${item.contactName}\n${item.caption}" else item.contactName
         box.addView(TextView(this).apply {
-            text = "الاسم: ${item.contactName}\nالتاريخ: ${item.createdAt}"
+            text = bodyText
         })
-        if (item.caption.isNotBlank()) {
-            box.addView(TextView(this).apply {
-                text = "الوصف: ${item.caption}"
-                setPadding(0, 6, 0, 8)
-            })
-        }
         val f = File(item.imagePath)
         if (f.exists()) {
             val iv = ImageView(this).apply {
@@ -1228,7 +1285,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(box)
 
         AlertDialog.Builder(this)
-            .setTitle("عرض الصورة: ${item.contactName}")
+            .setTitle(item.contactName)
             .setView(scroll)
             .setPositiveButton("تعديل الاسم / الصورة") { _, _ ->
                 showAddOrEditImageNoteDialog(existing = item)
