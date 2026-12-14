@@ -336,24 +336,23 @@ class MainActivity : AppCompatActivity() {
         if (incoming == null) return
         if (incoming.action != Intent.ACTION_SEND) return
 
-        val intentFingerprint = (incoming.action.orEmpty() +
-            (incoming.type.orEmpty()) +
-            (incoming.getStringExtra(Intent.EXTRA_TEXT).orEmpty()) +
-            (incoming.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.toString().orEmpty())).hashCode()
-
-        if (intentFingerprint != 0 && intentFingerprint == handledShareIntentHash) return
-        handledShareIntentHash = intentFingerprint
-
-        val mime = incoming.type.orEmpty()
+        val mime = incoming.type?.lowercase(Locale.ROOT).orEmpty()
         val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
-        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            incoming.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
-        }
 
-        if (streamUri != null && (mime.startsWith("image/") || mime.isEmpty())) {
+        @Suppress("DEPRECATION")
+        val rawStream: Any? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                ?: incoming.getParcelableExtra(Intent.EXTRA_STREAM)
+        } else {
+            incoming.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        val streamUri = rawStream as? Uri
+
+        val fingerprint = "${incoming.action}|$mime|$sharedText|${streamUri?.toString().orEmpty()}".hashCode()
+        if (fingerprint != 0 && fingerprint == handledShareIntentHash) return
+        handledShareIntentHash = fingerprint
+
+        if (streamUri != null && (mime.startsWith("image/") || mime.isEmpty() || mime == "*/*")) {
             val savedPath = copyUriToNotesStorage(streamUri)
             if (savedPath.isNotEmpty()) {
                 draftImageNotePath = savedPath
@@ -1262,7 +1261,7 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 24, 40, 12)
+            setPadding(36, 24, 36, 12)
         }
         val bodyText = if (item.caption.isNotBlank()) "${item.contactName}\n${item.caption}" else item.contactName
         box.addView(TextView(this).apply {
@@ -1270,15 +1269,30 @@ class MainActivity : AppCompatActivity() {
         })
         val f = File(item.imagePath)
         if (f.exists()) {
+            val imgUri = Uri.fromFile(f)
             val iv = ImageView(this).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    460
-                )
+                    780
+                ).apply {
+                    topMargin = 12
+                    bottomMargin = 12
+                }
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                setImageURI(Uri.fromFile(f))
+                setImageURI(imgUri)
+                setOnClickListener {
+                    showFullScreenImageDialog(item.contactName, imgUri)
+                }
             }
             box.addView(iv)
+
+            val btnZoom = Button(this).apply {
+                text = "تكبير الصورة بملء الشاشة"
+                setOnClickListener {
+                    showFullScreenImageDialog(item.contactName, imgUri)
+                }
+            }
+            box.addView(btnZoom)
         } else {
             box.addView(TextView(this).apply { text = "ملف الصورة غير موجود" })
         }
@@ -1300,6 +1314,30 @@ class MainActivity : AppCompatActivity() {
                 adapter.notifyDataSetChanged()
             }
             .setNeutralButton("إغلاق", null)
+            .show()
+    }
+
+    private fun showFullScreenImageDialog(titleText: String, imageUri: Uri) {
+        val fullLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(16, 24, 16, 16)
+        }
+
+        val ivFull = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                1150
+            )
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageURI(imageUri)
+        }
+        fullLayout.addView(ivFull)
+
+        AlertDialog.Builder(this)
+            .setTitle(titleText)
+            .setView(fullLayout)
+            .setPositiveButton("إغلاق التكبير", null)
             .show()
     }
 
