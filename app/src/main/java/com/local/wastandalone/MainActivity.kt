@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.TimePickerDialog
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -18,9 +19,11 @@ import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.LayoutInflater
@@ -100,7 +103,8 @@ class MainActivity : AppCompatActivity() {
     private data class ScheduleMeta(
         var day: String = "الكل",
         var repeat: String = "مرة واحدة",
-        var scheduledTime: String = ""
+        var scheduledTime: String = "",
+        var isPinned: Boolean = false
     )
 
     private data class ScheduledMessageItem(
@@ -134,7 +138,8 @@ class MainActivity : AppCompatActivity() {
         val id: String,
         var contactName: String,
         var noteText: String,
-        val createdAt: String
+        val createdAt: String,
+        var updatedAt: String = ""
     )
 
     private data class ImageNoteItem(
@@ -142,17 +147,8 @@ class MainActivity : AppCompatActivity() {
         var contactName: String,
         var imagePath: String,
         var caption: String,
-        val createdAt: String
-    )
-
-    private data class UnifiedNoteEntry(
-        val isImage: Boolean,
-        val id: String,
-        val contactName: String,
         val createdAt: String,
-        val summaryText: String,
-        val textItem: TextNoteItem? = null,
-        val imageItem: ImageNoteItem? = null
+        var updatedAt: String = ""
     )
 
     private lateinit var rootLayout: ViewGroup
@@ -174,6 +170,7 @@ class MainActivity : AppCompatActivity() {
 
     private var tvBrandTitle: TextView? = null
     private var btnSearchSuggest: Button? = null
+    private var btnCategoryQuick: Button? = null
     private var spDayFilter: Spinner? = null
     private var btnDarkMode: Button? = null
     private var btnSchedule: Button? = null
@@ -189,7 +186,7 @@ class MainActivity : AppCompatActivity() {
     private val pendingOfflineQueue = mutableListOf<PendingOfflineItem>()
     private val textNotes = mutableListOf<TextNoteItem>()
     private val imageNotes = mutableListOf<ImageNoteItem>()
-    private var selectedImageUri: Uri? = null
+    private val selectedImageUris = mutableListOf<Uri>()
     private lateinit var adapter: ContactAdapter
 
     private val scheduleMetaMap = mutableMapOf<String, ScheduleMeta>()
@@ -221,22 +218,25 @@ class MainActivity : AppCompatActivity() {
     )
     private val repeatList = listOf("مرة واحدة", "يومي", "أسبوعي")
 
-    private val pickImageLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (_: Exception) {
+    private val pickImagesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            selectedImageUris.clear()
+            uris.forEach { uri ->
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Exception) {
+                }
+                selectedImageUris.add(uri)
             }
-            selectedImageUri = uri
-            safeSetImageUri(ivPreview, uri)
+            safeSetImageUri(ivPreview, selectedImageUris.first())
             ivPreview.visibility = View.VISIBLE
             btnClearImage.visibility = View.VISIBLE
-            tvImageName.text = "صورة مرفقة (إرسال الصورة فقط بدون أي بيان أو نص)"
+            tvImageName.text = "تم إرفاق ${selectedImageUris.size} صورة للإرسال"
             adapter.notifyDataSetChanged()
         }
     }
@@ -274,17 +274,7 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) {
             try {
                 val text = contentResolver.openInputStream(uri)?.bufferedReader()?.readText() ?: ""
-                val imported = LocalStorageHelper.importFromJsonText(
-                    text,
-                    etCountryCode.text.toString().ifBlank { "967" }
-                )
-                if (imported.isNotEmpty()) {
-                    allContacts.addAll(imported)
-                    LocalStorageHelper.saveContacts(this, allContacts)
-                    refreshCategories()
-                    applyFilter()
-                    Toast.makeText(this, "تم استيراد ${imported.size} جهة اتصال", Toast.LENGTH_SHORT).show()
-                }
+                importBackupJsonString(text)
             } catch (_: Exception) {
                 Toast.makeText(this, "تعذر قراءة ملف JSON", Toast.LENGTH_SHORT).show()
             }
@@ -639,11 +629,12 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        var currentList = allContacts.toList()
+        var currentList = sortContactsWithPinnedFirst(allContacts)
         fun formatRow(c: ContactItem): String {
+            val pin = if (getMetaFor(c.id).isPinned) "📌 " else ""
             val check = if (c.isSelected) "☑" else "☐"
             val sent = if (c.isSent) " (✓)" else ""
-            return "$check ${c.name} • ${c.phone} [${c.category}]$sent"
+            return "$pin$check ${c.name} • ${c.phone} [${c.category}]$sent"
         }
 
         val listAdapter = ArrayAdapter(
@@ -655,7 +646,7 @@ class MainActivity : AppCompatActivity() {
 
         fun refreshSavedList(qStr: String) {
             val q = qStr.trim().lowercase()
-            currentList = if (q.isEmpty()) {
+            val base = if (q.isEmpty()) {
                 allContacts.toList()
             } else {
                 allContacts.filter { c ->
@@ -664,6 +655,7 @@ class MainActivity : AppCompatActivity() {
                         c.category.lowercase().contains(q)
                 }
             }
+            currentList = sortContactsWithPinnedFirst(base)
             tvCount.text = "المعروض: ${currentList.size} من ${allContacts.size}"
             listAdapter.clear()
             listAdapter.addAll(currentList.map { formatRow(it) })
@@ -694,7 +686,9 @@ class MainActivity : AppCompatActivity() {
         lvSaved.setOnItemClickListener { _, _, position, _ ->
             if (position in currentList.indices) {
                 val chosen = currentList[position]
+                val meta = getMetaFor(chosen.id)
                 val opts = arrayOf(
+                    if (meta.isPinned) "إلغاء التثبيت من البداية" else "تثبيت الاسم في البداية",
                     if (chosen.isSelected) "إلغاء التأشير للإرسال الجماعي" else "تأشير للإرسال الجماعي",
                     "إرسال واتساب الآن",
                     "تعديل الاسم / الرقم / التصنيف",
@@ -705,21 +699,27 @@ class MainActivity : AppCompatActivity() {
                     .setItems(opts) { _, optIdx ->
                         when (optIdx) {
                             0 -> {
+                                meta.isPinned = !meta.isPinned
+                                saveScheduleMeta(chosen.id, meta)
+                                applyFilter()
+                                refreshSavedList(etFilter.text.toString())
+                            }
+                            1 -> {
                                 chosen.isSelected = !chosen.isSelected
                                 LocalStorageHelper.saveContacts(this, allContacts)
                                 adapter.notifyDataSetChanged()
                                 updateStats()
                                 refreshSavedList(etFilter.text.toString())
                             }
-                            1 -> {
+                            2 -> {
                                 dialog.dismiss()
                                 sendSingleContact(chosen)
                             }
-                            2 -> {
+                            3 -> {
                                 dialog.dismiss()
                                 showEditContactDialog(chosen)
                             }
-                            3 -> {
+                            4 -> {
                                 allContacts.removeAll { it.id == chosen.id }
                                 LocalStorageHelper.saveContacts(this, allContacts)
                                 refreshCategories()
@@ -845,6 +845,104 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showCategoryManagementDialog() {
+        val cats = existingCategoriesList()
+        val options = arrayOf(
+            "اختيار تصنيف لعرضه في القائمة",
+            "+ إضافة تصنيف جديد",
+            "تعديل / إعادة تسمية تصنيف موجود"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("إدارة التصنيفات")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        val filterChoices = mutableListOf("الكل")
+                        filterChoices.addAll(cats)
+                        AlertDialog.Builder(this)
+                            .setTitle("اختر تصنيفاً")
+                            .setItems(filterChoices.toTypedArray()) { _, idx ->
+                                refreshCategories()
+                                val target = filterChoices[idx]
+                                val spIdx = (0 until spCategory.adapter.count).firstOrNull {
+                                    spCategory.adapter.getItem(it)?.toString() == target
+                                } ?: 0
+                                spCategory.setSelection(spIdx)
+                                applyFilter()
+                            }
+                            .show()
+                    }
+                    1 -> {
+                        val etNewCat = EditText(this).apply {
+                            hint = "اسم التصنيف الجديد"
+                        }
+                        AlertDialog.Builder(this)
+                            .setTitle("إضافة تصنيف جديد")
+                            .setView(etNewCat)
+                            .setPositiveButton("حفظ") { _, _ ->
+                                val newCat = etNewCat.text.toString().trim()
+                                if (newCat.isNotEmpty()) {
+                                    if (allContacts.none { it.category.equals(newCat, ignoreCase = true) }) {
+                                        val placeholderId = "cat_${System.currentTimeMillis()}"
+                                        allContacts.add(
+                                            ContactItem(
+                                                id = placeholderId,
+                                                name = "تصنيف: $newCat",
+                                                phone = "",
+                                                category = newCat,
+                                                isSelected = false
+                                            )
+                                        )
+                                        LocalStorageHelper.saveContacts(this, allContacts)
+                                    }
+                                    refreshCategories()
+                                    applyFilter()
+                                    Toast.makeText(this, "تمت إضافة التصنيف: $newCat", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .setNegativeButton("إلغاء", null)
+                            .show()
+                    }
+                    2 -> {
+                        if (cats.isEmpty()) {
+                            Toast.makeText(this, "لا توجد تصنيفات لتعديلها", Toast.LENGTH_SHORT).show()
+                            return@setItems
+                        }
+                        AlertDialog.Builder(this)
+                            .setTitle("اختر تصنيفاً لتعديله")
+                            .setItems(cats.toTypedArray()) { _, idx ->
+                                val oldCat = cats[idx]
+                                val etRename = EditText(this).apply {
+                                    hint = "الاسم الجديد للتصنيف"
+                                    setText(oldCat)
+                                }
+                                AlertDialog.Builder(this)
+                                    .setTitle("تعديل التصنيف: $oldCat")
+                                    .setView(etRename)
+                                    .setPositiveButton("تحديث") { _, _ ->
+                                        val updatedCat = etRename.text.toString().trim()
+                                        if (updatedCat.isNotEmpty() && updatedCat != oldCat) {
+                                            allContacts.forEach { c ->
+                                                if (c.category.equals(oldCat, ignoreCase = true)) {
+                                                    c.category = updatedCat
+                                                }
+                                            }
+                                            LocalStorageHelper.saveContacts(this, allContacts)
+                                            refreshCategories()
+                                            applyFilter()
+                                            Toast.makeText(this, "تم تحديث التصنيف إلى: $updatedCat", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                    .setNegativeButton("إلغاء", null)
+                                    .show()
+                            }
+                            .show()
+                    }
+                }
+            }
+            .show()
+    }
+
     private fun copyUriToNotesStorage(uri: Uri): String {
         return try {
             val dir = File(filesDir, "image_notes")
@@ -875,7 +973,8 @@ class MainActivity : AppCompatActivity() {
                         id = obj.optString("id"),
                         contactName = obj.optString("contactName"),
                         noteText = obj.optString("noteText"),
-                        createdAt = obj.optString("createdAt")
+                        createdAt = obj.optString("createdAt"),
+                        updatedAt = obj.optString("updatedAt", "")
                     )
                 )
             }
@@ -892,7 +991,8 @@ class MainActivity : AppCompatActivity() {
                         contactName = obj.optString("contactName"),
                         imagePath = obj.optString("imagePath"),
                         caption = obj.optString("caption"),
-                        createdAt = obj.optString("createdAt")
+                        createdAt = obj.optString("createdAt"),
+                        updatedAt = obj.optString("updatedAt", "")
                     )
                 )
             }
@@ -909,6 +1009,7 @@ class MainActivity : AppCompatActivity() {
                     put("contactName", n.contactName)
                     put("noteText", n.noteText)
                     put("createdAt", n.createdAt)
+                    put("updatedAt", n.updatedAt)
                 }
             )
         }
@@ -922,6 +1023,7 @@ class MainActivity : AppCompatActivity() {
                     put("imagePath", n.imagePath)
                     put("caption", n.caption)
                     put("createdAt", n.createdAt)
+                    put("updatedAt", n.updatedAt)
                 }
             )
         }
@@ -943,52 +1045,36 @@ class MainActivity : AppCompatActivity() {
         btnSavedContactsView?.text = "الأسماء (${allContacts.size})"
     }
 
-    private fun buildUnifiedNotesList(filterName: String = ""): List<UnifiedNoteEntry> {
-        val result = mutableListOf<UnifiedNoteEntry>()
+    private fun showNotesHubDialog(preselectedName: String = "") {
+        ensureDeviceContactsLoadedIfPermitted()
+
+        val peopleMap = linkedMapOf<String, Pair<MutableList<ImageNoteItem>, MutableList<TextNoteItem>>>()
         imageNotes.forEach { img ->
-            if (filterName.isBlank() || img.contactName.equals(filterName.trim(), ignoreCase = true)) {
-                val noteBody = img.caption.ifBlank { "صورة" }
-                result.add(
-                    UnifiedNoteEntry(
-                        isImage = true,
-                        id = img.id,
-                        contactName = img.contactName,
-                        createdAt = img.createdAt,
-                        summaryText = "${img.contactName}\n$noteBody",
-                        imageItem = img
-                    )
-                )
+            val key = img.contactName.trim().ifEmpty { "بدون اسم" }
+            if (preselectedName.isBlank() || key.equals(preselectedName.trim(), ignoreCase = true)) {
+                val pair = peopleMap.getOrPut(key) { Pair(mutableListOf(), mutableListOf()) }
+                pair.first.add(img)
             }
         }
         textNotes.forEach { txt ->
-            if (filterName.isBlank() || txt.contactName.equals(filterName.trim(), ignoreCase = true)) {
-                result.add(
-                    UnifiedNoteEntry(
-                        isImage = false,
-                        id = txt.id,
-                        contactName = txt.contactName,
-                        createdAt = txt.createdAt,
-                        summaryText = "${txt.contactName}\n${txt.noteText}",
-                        textItem = txt
-                    )
-                )
+            val key = txt.contactName.trim().ifEmpty { "بدون اسم" }
+            if (preselectedName.isBlank() || key.equals(preselectedName.trim(), ignoreCase = true)) {
+                val pair = peopleMap.getOrPut(key) { Pair(mutableListOf(), mutableListOf()) }
+                pair.second.add(txt)
             }
         }
-        return result
-    }
 
-    private fun showNotesHubDialog(preselectedName: String = "") {
-        ensureDeviceContactsLoadedIfPermitted()
-        val unified = buildUnifiedNotesList(preselectedName)
+        val totalItems = peopleMap.values.sumOf { it.first.size + it.second.size }
         val header = if (preselectedName.isNotBlank()) {
-            "ملاحظات: $preselectedName"
+            "بريد ملاحظات: $preselectedName"
         } else {
-            "الملاحظات (${unified.size})"
+            "صندوق الملاحظات ($totalItems)"
         }
 
+        val scroll = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 20, 32, 12)
+            setPadding(32, 20, 32, 16)
         }
 
         val btnAddText = Button(this).apply {
@@ -1003,66 +1089,138 @@ class MainActivity : AppCompatActivity() {
                 showAddOrEditImageNoteDialog(existing = null, defaultName = preselectedName)
             }
         }
-
         box.addView(btnAddText)
         box.addView(btnAddImg)
 
-        if (unified.isEmpty()) {
+        if (peopleMap.isEmpty()) {
             box.addView(TextView(this).apply {
                 text = "لا توجد ملاحظات محفوظة بعد."
                 setPadding(8, 16, 8, 8)
             })
         } else {
-            val lv = ListView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    600
-                )
-                adapter = ArrayAdapter(
-                    this@MainActivity,
-                    android.R.layout.simple_list_item_1,
-                    unified.map { it.summaryText }
-                )
-            }
-            box.addView(lv)
+            val primaryText = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
+            val mutedText = if (isDarkMode) Color.parseColor("#B0B0B0") else Color.parseColor("#555555")
+            val cardBg = if (isDarkMode) Color.parseColor("#1E1E1E") else Color.parseColor("#F2F2F2")
+            val itemBg = if (isDarkMode) Color.parseColor("#2A2A2A") else Color.parseColor("#FFFFFF")
 
-            val dialog = AlertDialog.Builder(this)
-                .setTitle(header)
-                .setView(box)
-                .setNegativeButton("إغلاق", null)
-                .create()
+            peopleMap.forEach { (personName, pair) ->
+                val imgs = pair.first
+                val txts = pair.second
 
-            lv.setOnItemClickListener { _, _, position, _ ->
-                if (position in unified.indices) {
-                    val chosen = unified[position]
-                    dialog.dismiss()
-                    if (chosen.isImage && chosen.imageItem != null) {
-                        showSingleImageNoteDialog(chosen.imageItem)
-                    } else if (!chosen.isImage && chosen.textItem != null) {
-                        val tItem = chosen.textItem
+                val personCard = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(cardBg)
+                    setPadding(20, 16, 20, 16)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = 14
+                    }
+                }
+
+                val tvPersonHeader = TextView(this).apply {
+                    text = "✉ $personName (${imgs.size + txts.size})"
+                    textSize = 16f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(primaryText)
+                    setPadding(0, 0, 0, 8)
+                }
+                personCard.addView(tvPersonHeader)
+
+                imgs.forEach { img ->
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setBackgroundColor(itemBg)
+                        setPadding(14, 10, 14, 10)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = 6 }
+                    }
+                    val title = if (img.caption.isNotBlank()) "🖼 ${img.caption}" else "🖼 صورة محفوظة"
+                    val tvTitle = TextView(this).apply {
+                        text = title
+                        setTextColor(primaryText)
+                    }
+                    val dateLine = if (img.updatedAt.isNotBlank()) {
+                        "تاريخ الحفظ: ${img.createdAt} • معدّلة: ${img.updatedAt}"
+                    } else {
+                        "تاريخ الحفظ: ${img.createdAt}"
+                    }
+                    val tvDate = TextView(this).apply {
+                        text = dateLine
+                        textSize = 11f
+                        setTextColor(mutedText)
+                    }
+                    row.addView(tvTitle)
+                    row.addView(tvDate)
+                    row.setOnClickListener {
+                        showSingleImageNoteDialog(img)
+                    }
+                    personCard.addView(row)
+                }
+
+                txts.forEach { txt ->
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setBackgroundColor(itemBg)
+                        setPadding(14, 10, 14, 10)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = 6 }
+                    }
+                    val tvBody = TextView(this).apply {
+                        text = "📝 ${txt.noteText}"
+                        setTextColor(primaryText)
+                    }
+                    val dateLine = if (txt.updatedAt.isNotBlank()) {
+                        "تاريخ الحفظ: ${txt.createdAt} • معدّلة: ${txt.updatedAt}"
+                    } else {
+                        "تاريخ الحفظ: ${txt.createdAt}"
+                    }
+                    val tvDate = TextView(this).apply {
+                        text = dateLine
+                        textSize = 11f
+                        setTextColor(mutedText)
+                    }
+                    row.addView(tvBody)
+                    row.addView(tvDate)
+                    row.setOnClickListener {
+                        val detail = buildString {
+                            append(txt.noteText)
+                            append("\n\nتاريخ الحفظ: ${txt.createdAt}")
+                            if (txt.updatedAt.isNotBlank()) {
+                                append("\nمعدّلة: ${txt.updatedAt}")
+                            }
+                        }
                         AlertDialog.Builder(this)
-                            .setTitle(tItem.contactName)
-                            .setMessage(tItem.noteText)
+                            .setTitle(personName)
+                            .setMessage(detail)
                             .setPositiveButton("تعديل") { _, _ ->
-                                showAddOrEditTextNoteDialog(existing = tItem)
+                                showAddOrEditTextNoteDialog(existing = txt)
                             }
                             .setNegativeButton("حذف") { _, _ ->
-                                textNotes.removeAll { it.id == tItem.id }
+                                textNotes.removeAll { it.id == txt.id }
                                 saveNotesData()
                                 showNotesHubDialog(preselectedName)
                             }
                             .setNeutralButton("إغلاق", null)
                             .show()
                     }
+                    personCard.addView(row)
                 }
+
+                box.addView(personCard)
             }
-            dialog.show()
-            return
         }
+
+        scroll.addView(box)
 
         AlertDialog.Builder(this)
             .setTitle(header)
-            .setView(box)
+            .setView(scroll)
             .setNegativeButton("إغلاق", null)
             .show()
     }
@@ -1095,6 +1253,19 @@ class MainActivity : AppCompatActivity() {
         }
         layout.addView(etText)
 
+        if (existing != null) {
+            val metaText = if (existing.updatedAt.isNotBlank()) {
+                "تاريخ الحفظ: ${existing.createdAt} • معدّلة: ${existing.updatedAt}"
+            } else {
+                "تاريخ الحفظ: ${existing.createdAt}"
+            }
+            layout.addView(TextView(this).apply {
+                text = metaText
+                textSize = 11f
+                setPadding(4, 8, 4, 0)
+            })
+        }
+
         AlertDialog.Builder(this)
             .setTitle(if (existing == null) "ملاحظة نصية جديدة" else "تعديل ملاحظة نصية")
             .setView(layout)
@@ -1105,6 +1276,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "اختر الاسم واكتب الملاحظة النصية", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
+                val nowStamp = "${currentDayArabic()} ${currentDateFormatted()} • ${currentTimeString()}"
                 if (existing == null) {
                     textNotes.add(
                         0,
@@ -1112,13 +1284,18 @@ class MainActivity : AppCompatActivity() {
                             id = System.currentTimeMillis().toString(),
                             contactName = targetName,
                             noteText = body,
-                            createdAt = "${currentDayArabic()} • ${currentTimeString()}"
+                            createdAt = nowStamp,
+                            updatedAt = ""
                         )
                     )
                 } else {
                     val idx = textNotes.indexOfFirst { it.id == existing.id }
                     if (idx >= 0) {
-                        textNotes[idx] = existing.copy(contactName = targetName, noteText = body)
+                        textNotes[idx] = existing.copy(
+                            contactName = targetName,
+                            noteText = body,
+                            updatedAt = nowStamp
+                        )
                     }
                 }
                 saveNotesData()
@@ -1171,7 +1348,7 @@ class MainActivity : AppCompatActivity() {
         val ivPhoto = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                420
+                560
             ).apply { bottomMargin = 16 }
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = if (draftImageNoteUri != null) View.VISIBLE else View.GONE
@@ -1202,6 +1379,20 @@ class MainActivity : AppCompatActivity() {
         layout.addView(tvChooseNameLabel)
         attachNameAndContactPicker(layout, etCustomName, initName, etPhone = null)
         layout.addView(etCaption)
+
+        if (existing != null) {
+            val metaText = if (existing.updatedAt.isNotBlank()) {
+                "تاريخ الحفظ: ${existing.createdAt} • معدّلة: ${existing.updatedAt}"
+            } else {
+                "تاريخ الحفظ: ${existing.createdAt}"
+            }
+            layout.addView(TextView(this).apply {
+                text = metaText
+                textSize = 11f
+                setPadding(4, 8, 4, 0)
+            })
+        }
+
         scroll.addView(layout)
 
         AlertDialog.Builder(this)
@@ -1218,6 +1409,7 @@ class MainActivity : AppCompatActivity() {
                     return@setPositiveButton
                 }
                 val cap = etCaption.text.toString().trim()
+                val nowStamp = "${currentDayArabic()} ${currentDateFormatted()} • ${currentTimeString()}"
                 if (existing == null) {
                     imageNotes.add(
                         0,
@@ -1226,7 +1418,8 @@ class MainActivity : AppCompatActivity() {
                             contactName = chosenName,
                             imagePath = draftImageNotePath,
                             caption = cap,
-                            createdAt = "${currentDayArabic()} • ${currentTimeString()}"
+                            createdAt = nowStamp,
+                            updatedAt = ""
                         )
                     )
                 } else {
@@ -1235,7 +1428,8 @@ class MainActivity : AppCompatActivity() {
                         imageNotes[idx] = existing.copy(
                             contactName = chosenName,
                             imagePath = draftImageNotePath,
-                            caption = cap
+                            caption = cap,
+                            updatedAt = nowStamp
                         )
                     }
                 }
@@ -1261,21 +1455,32 @@ class MainActivity : AppCompatActivity() {
         val scroll = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(36, 24, 36, 12)
+            setPadding(28, 20, 28, 12)
         }
         val bodyText = if (item.caption.isNotBlank()) "${item.contactName}\n${item.caption}" else item.contactName
         box.addView(TextView(this).apply {
             text = bodyText
         })
+        val dateLine = if (item.updatedAt.isNotBlank()) {
+            "تاريخ الحفظ: ${item.createdAt} • معدّلة: ${item.updatedAt}"
+        } else {
+            "تاريخ الحفظ: ${item.createdAt}"
+        }
+        box.addView(TextView(this).apply {
+            text = dateLine
+            textSize = 11f
+            setPadding(0, 4, 0, 8)
+        })
+
         val f = File(item.imagePath)
         if (f.exists()) {
             val imgUri = Uri.fromFile(f)
             val iv = ImageView(this).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
-                    780
+                    920
                 ).apply {
-                    topMargin = 12
+                    topMargin = 8
                     bottomMargin = 12
                 }
                 scaleType = ImageView.ScaleType.FIT_CENTER
@@ -1318,25 +1523,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showFullScreenImageDialog(titleText: String, imageUri: Uri) {
+        val dm = resources.displayMetrics
+        val bigHeight = (dm.heightPixels * 0.78).toInt().coerceAtLeast(1100)
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
         val fullLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
-            setPadding(16, 24, 16, 16)
+            setPadding(8, 12, 8, 12)
         }
 
         val ivFull = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                1150
+                bigHeight
             )
             scaleType = ImageView.ScaleType.FIT_CENTER
             setImageURI(imageUri)
         }
         fullLayout.addView(ivFull)
+        scroll.addView(fullLayout)
 
         AlertDialog.Builder(this)
             .setTitle(titleText)
-            .setView(fullLayout)
+            .setView(scroll)
             .setPositiveButton("إغلاق التكبير", null)
             .show()
     }
@@ -1503,7 +1715,7 @@ class MainActivity : AppCompatActivity() {
             contactName = first.contactName,
             phone = first.phone,
             messageText = first.messageText,
-            allowImage = false,
+            allowImages = false,
             recordIfOffline = false
         )
     }
@@ -1528,7 +1740,7 @@ class MainActivity : AppCompatActivity() {
                         contactName = p.contactName,
                         phone = p.phone,
                         messageText = p.messageText,
-                        allowImage = false,
+                        allowImages = false,
                         recordIfOffline = false
                     )
                 }
@@ -1542,6 +1754,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentTimeString(): String {
         val sdf = SimpleDateFormat("hh:mm a", Locale("ar"))
+        return sdf.format(Date())
+    }
+
+    private fun currentDateFormatted(): String {
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
         return sdf.format(Date())
     }
 
@@ -1565,10 +1782,12 @@ class MainActivity : AppCompatActivity() {
             val str = value?.toString().orEmpty()
             val parts = str.split("|")
             if (parts.size >= 3) {
+                val pinnedFlag = parts.getOrNull(3)?.equals("1") == true
                 scheduleMetaMap[key] = ScheduleMeta(
                     day = parts[0].ifBlank { "الكل" },
                     repeat = parts[1].ifBlank { "مرة واحدة" },
-                    scheduledTime = parts[2]
+                    scheduledTime = parts[2],
+                    isPinned = pinnedFlag
                 )
             }
         }
@@ -1577,15 +1796,20 @@ class MainActivity : AppCompatActivity() {
     private fun saveScheduleMeta(contactId: String, meta: ScheduleMeta) {
         scheduleMetaMap[contactId] = meta
         val prefs = getSharedPreferences("wa_schedule_meta", Context.MODE_PRIVATE)
+        val pinBit = if (meta.isPinned) "1" else "0"
         prefs.edit()
-            .putString(contactId, "${meta.day}|${meta.repeat}|${meta.scheduledTime}")
+            .putString(contactId, "${meta.day}|${meta.repeat}|${meta.scheduledTime}|$pinBit")
             .apply()
     }
 
     private fun getMetaFor(contactId: String): ScheduleMeta {
         return scheduleMetaMap.getOrPut(contactId) {
-            ScheduleMeta(day = currentDayArabic(), repeat = "مرة واحدة", scheduledTime = "")
+            ScheduleMeta(day = currentDayArabic(), repeat = "مرة واحدة", scheduledTime = "", isPinned = false)
         }
+    }
+
+    private fun sortContactsWithPinnedFirst(list: List<ContactItem>): List<ContactItem> {
+        return list.sortedByDescending { if (getMetaFor(it.id).isPinned) 1 else 0 }
     }
 
     private fun loadMessageSchedules() {
@@ -1698,7 +1922,7 @@ class MainActivity : AppCompatActivity() {
                 contactName = item.contactName,
                 phone = item.phone,
                 messageText = item.messageText,
-                allowImage = false,
+                allowImages = false,
                 recordIfOffline = true
             )
         } catch (e: Exception) {
@@ -1775,6 +1999,18 @@ class MainActivity : AppCompatActivity() {
         btnBackup.text = "نسخ/استيراد"
         btnSelectAll.text = "تحديد الكل"
         btnSendNext.text = "إرسال واتس"
+
+        (btnSendNext.parent as? ViewGroup)?.let { sendParent ->
+            val catBtn = Button(this).apply {
+                text = "التصنيف"
+                textSize = 12f
+                setOnClickListener {
+                    showCategoryManagementDialog()
+                }
+            }
+            sendParent.addView(catBtn)
+            btnCategoryQuick = catBtn
+        }
 
         (etSearch.parent as? ViewGroup)?.let { searchParent ->
             val suggestBtn = Button(this).apply {
@@ -2001,11 +2237,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPickImage.setOnClickListener {
-            pickImageLauncher.launch(arrayOf("image/*"))
+            pickImagesLauncher.launch(arrayOf("image/*"))
         }
 
         btnClearImage.setOnClickListener {
-            selectedImageUri = null
+            selectedImageUris.clear()
             ivPreview.setImageDrawable(null)
             ivPreview.visibility = View.GONE
             btnClearImage.visibility = View.GONE
@@ -2096,7 +2332,7 @@ class MainActivity : AppCompatActivity() {
                 hint = "رقم الهاتف"
             }
             val etMsg = EditText(this).apply {
-                hint = "نص الرسالة المجدولة (يُتجاهل إذا أرفقت صورة)"
+                hint = "نص الرسالة المجدولة (يُتجاهل إذا أرفقت صوراً)"
                 setText(etMessage.text.toString())
             }
 
@@ -2337,7 +2573,7 @@ class MainActivity : AppCompatActivity() {
         contactName: String,
         phone: String,
         messageText: String,
-        allowImage: Boolean,
+        allowImages: Boolean,
         recordIfOffline: Boolean = true
     ) {
         try {
@@ -2353,14 +2589,14 @@ class MainActivity : AppCompatActivity() {
                 isSent = true
             )
 
-            val hasImage = allowImage && selectedImageUri != null
-            val textToSend = if (hasImage) "" else messageText
+            val hasImages = allowImages && selectedImageUris.isNotEmpty()
+            val textToSend = if (hasImages) "" else messageText
 
-            if (hasImage && selectedImageUri != null) {
+            if (hasImages && selectedImageUris.size == 1) {
                 try {
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                         type = "image/*"
-                        putExtra(Intent.EXTRA_STREAM, selectedImageUri)
+                        putExtra(Intent.EXTRA_STREAM, selectedImageUris.first())
                         val cleanDigits = phone.filter { it.isDigit() }
                         if (cleanDigits.isNotEmpty()) {
                             putExtra("jid", "$cleanDigits@s.whatsapp.net")
@@ -2372,6 +2608,22 @@ class MainActivity : AppCompatActivity() {
                     return
                 } catch (_: Exception) {
                 }
+            } else if (hasImages && selectedImageUris.size > 1) {
+                try {
+                    val multiIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                        type = "image/*"
+                        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(selectedImageUris))
+                        val cleanDigits = phone.filter { it.isDigit() }
+                        if (cleanDigits.isNotEmpty()) {
+                            putExtra("jid", "$cleanDigits@s.whatsapp.net")
+                        }
+                        setPackage(if (cbBusiness.isChecked) "com.whatsapp.w4b" else "com.whatsapp")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(multiIntent)
+                    return
+                } catch (_: Exception) {
+                }
             }
 
             WhatsAppShareHelper.sendToContact(
@@ -2379,7 +2631,7 @@ class MainActivity : AppCompatActivity() {
                 contact = tempContact,
                 countryCode = etCountryCode.text.toString().ifBlank { "967" },
                 messageTemplate = textToSend,
-                imageUri = if (allowImage) selectedImageUri else null,
+                imageUri = if (allowImages) selectedImageUris.firstOrNull() else null,
                 useBusinessApp = cbBusiness.isChecked
             )
         } catch (_: Exception) {
@@ -2417,8 +2669,8 @@ class MainActivity : AppCompatActivity() {
             }
             saveScheduleMeta(contact.id, meta)
 
-            val hasImage = selectedImageUri != null
-            val textToSend = if (hasImage) "" else etMessage.text.toString()
+            val hasImages = selectedImageUris.isNotEmpty()
+            val textToSend = if (hasImages) "" else etMessage.text.toString()
 
             contact.isSent = true
             LocalStorageHelper.saveContacts(this, allContacts)
@@ -2429,7 +2681,7 @@ class MainActivity : AppCompatActivity() {
                 contactName = contact.name,
                 phone = contact.phone,
                 messageText = textToSend,
-                allowImage = true,
+                allowImages = true,
                 recordIfOffline = true
             )
         } catch (_: Exception) {
@@ -2564,7 +2816,8 @@ class MainActivity : AppCompatActivity() {
         parentLayout: LinearLayout,
         initialDay: String,
         initialRepeat: String,
-        initialTime: String
+        initialTime: String,
+        initialPinned: Boolean
     ): Pair<Spinner, Spinner> {
         val tvDayLabel = TextView(this).apply { text = "اليوم:" }
         val spDay = Spinner(this).apply {
@@ -2608,11 +2861,16 @@ class MainActivity : AppCompatActivity() {
             hint = "التصنيف (اختر أو اكتب تصنيفاً جديداً)"
             setText("عام")
         }
+        val cbPin = CheckBox(this).apply {
+            text = "تثبيت الاسم في البداية"
+            isChecked = false
+        }
 
         attachNameAndContactPicker(layout, etName, "", etPhone = etPhone)
         layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, "عام")
-        val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, currentDayArabic(), "مرة واحدة", "")
+        layout.addView(cbPin)
+        val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, currentDayArabic(), "مرة واحدة", "", cbPin.isChecked)
 
         AlertDialog.Builder(this)
             .setTitle("إضافة جهة اتصال وتصنيفها")
@@ -2641,7 +2899,8 @@ class MainActivity : AppCompatActivity() {
                         ScheduleMeta(
                             day = spDay.selectedItem?.toString() ?: currentDayArabic(),
                             repeat = spRepeat.selectedItem?.toString() ?: "مرة واحدة",
-                            scheduledTime = currentTimeString()
+                            scheduledTime = currentTimeString(),
+                            isPinned = cbPin.isChecked
                         )
                     )
                     LocalStorageHelper.saveContacts(this, allContacts)
@@ -2677,11 +2936,16 @@ class MainActivity : AppCompatActivity() {
             hint = "التصنيف (اختر أو اكتب تصنيفاً جديداً)"
             setText(contact.category)
         }
+        val cbPin = CheckBox(this).apply {
+            text = "تثبيت الاسم في البداية"
+            isChecked = meta.isPinned
+        }
 
         attachNameAndContactPicker(layout, etName, contact.name, etPhone = etPhone)
         layout.addView(etPhone)
         attachCategoryPicker(layout, etCat, contact.category)
-        val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, meta.day, meta.repeat, meta.scheduledTime)
+        layout.addView(cbPin)
+        val (spDay, spRepeat) = attachDayAndRepeatPickers(layout, meta.day, meta.repeat, meta.scheduledTime, meta.isPinned)
 
         val btnOpenNotesForContact = Button(this).apply {
             val tCount = textNotes.count { it.contactName.equals(contact.name.trim(), ignoreCase = true) }
@@ -2721,7 +2985,8 @@ class MainActivity : AppCompatActivity() {
                         ScheduleMeta(
                             day = spDay.selectedItem?.toString() ?: meta.day,
                             repeat = spRepeat.selectedItem?.toString() ?: meta.repeat,
-                            scheduledTime = meta.scheduledTime.ifBlank { currentTimeString() }
+                            scheduledTime = meta.scheduledTime.ifBlank { currentTimeString() },
+                            isPinned = cbPin.isChecked
                         )
                     )
                     LocalStorageHelper.saveContacts(this, allContacts)
@@ -2786,18 +3051,18 @@ class MainActivity : AppCompatActivity() {
         val q = etSearch.text.toString().trim().lowercase()
         val selectedCat = spCategory.selectedItem?.toString() ?: "الكل"
 
+        val matched = allContacts.filter { c ->
+            val matchCat = selectedCat == "الكل" || c.category == selectedCat
+            val matchDay = matchesSelectedDayFilter(c)
+            val matchQuery = q.isEmpty() ||
+                c.name.lowercase().contains(q) ||
+                c.phone.contains(q) ||
+                c.category.lowercase().contains(q)
+            matchCat && matchDay && matchQuery
+        }
+
         filteredContacts.clear()
-        filteredContacts.addAll(
-            allContacts.filter { c ->
-                val matchCat = selectedCat == "الكل" || c.category == selectedCat
-                val matchDay = matchesSelectedDayFilter(c)
-                val matchQuery = q.isEmpty() ||
-                    c.name.lowercase().contains(q) ||
-                    c.phone.contains(q) ||
-                    c.category.lowercase().contains(q)
-                matchCat && matchDay && matchQuery
-            }
-        )
+        filteredContacts.addAll(sortContactsWithPinnedFirst(matched))
         adapter.notifyDataSetChanged()
         updateStats()
     }
@@ -2813,9 +3078,184 @@ class MainActivity : AppCompatActivity() {
         tvStats.text = "المعروض: ${filteredContacts.size}/${allContacts.size} | المؤشّر: $selectedCount | المرسل: $sentCount | مجدول: $activeSched | ملاحظات: $notesTotal | معلّق: ${pendingOfflineQueue.size} | $netStatus • $nowLabel"
     }
 
+    private fun buildFullBackupJson(): String {
+        val contactsArr = JSONArray()
+        allContacts.forEach { c ->
+            val meta = getMetaFor(c.id)
+            contactsArr.put(
+                JSONObject().apply {
+                    put("id", c.id)
+                    put("name", c.name)
+                    put("phone", c.phone)
+                    put("category", c.category)
+                    put("isSelected", c.isSelected)
+                    put("isSent", c.isSent)
+                    put("day", meta.day)
+                    put("repeat", meta.repeat)
+                    put("scheduledTime", meta.scheduledTime)
+                    put("isPinned", meta.isPinned)
+                }
+            )
+        }
+
+        val textNotesArr = JSONArray()
+        textNotes.forEach { n ->
+            textNotesArr.put(
+                JSONObject().apply {
+                    put("id", n.id)
+                    put("contactName", n.contactName)
+                    put("noteText", n.noteText)
+                    put("createdAt", n.createdAt)
+                    put("updatedAt", n.updatedAt)
+                }
+            )
+        }
+
+        val imageNotesArr = JSONArray()
+        imageNotes.forEach { n ->
+            imageNotesArr.put(
+                JSONObject().apply {
+                    put("id", n.id)
+                    put("contactName", n.contactName)
+                    put("imagePath", n.imagePath)
+                    put("caption", n.caption)
+                    put("createdAt", n.createdAt)
+                    put("updatedAt", n.updatedAt)
+                }
+            )
+        }
+
+        return JSONObject().apply {
+            put("app", "emad_faisal_backup")
+            put("countryCode", etCountryCode.text.toString().ifBlank { "967" })
+            put("contacts", contactsArr)
+            put("textNotes", textNotesArr)
+            put("imageNotes", imageNotesArr)
+        }.toString(2)
+    }
+
+    private fun saveBackupToDownloads(jsonContent: String): String? {
+        val fileName = "emad_backup_${System.currentTimeMillis()}.json"
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }
+                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(jsonContent.toByteArray(Charsets.UTF_8))
+                }
+                "${Environment.DIRECTORY_DOWNLOADS}/$fileName"
+            } else {
+                @Suppress("DEPRECATION")
+                val dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!dlDir.exists()) dlDir.mkdirs()
+                val outFile = File(dlDir, fileName)
+                FileOutputStream(outFile).use { out ->
+                    out.write(jsonContent.toByteArray(Charsets.UTF_8))
+                }
+                outFile.absolutePath
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun importBackupJsonString(rawJson: String) {
+        try {
+            val trimmed = rawJson.trim()
+            if (trimmed.startsWith("{")) {
+                val root = JSONObject(trimmed)
+                val cArr = root.optJSONArray("contacts")
+                if (cArr != null && cArr.length() > 0) {
+                    val country = root.optString("countryCode", etCountryCode.text.toString().ifBlank { "967" })
+                    val tempArr = JSONArray()
+                    for (i in 0 until cArr.length()) {
+                        val obj = cArr.getJSONObject(i)
+                        tempArr.put(obj)
+                        val cid = obj.optString("id")
+                        if (cid.isNotBlank()) {
+                            saveScheduleMeta(
+                                cid,
+                                ScheduleMeta(
+                                    day = obj.optString("day", "الكل"),
+                                    repeat = obj.optString("repeat", "مرة واحدة"),
+                                    scheduledTime = obj.optString("scheduledTime", ""),
+                                    isPinned = obj.optBoolean("isPinned", false)
+                                )
+                            )
+                        }
+                    }
+                    val importedContacts = LocalStorageHelper.importFromJsonText(tempArr.toString(), country)
+                    if (importedContacts.isNotEmpty()) {
+                        allContacts.clear()
+                        allContacts.addAll(importedContacts)
+                        LocalStorageHelper.saveContacts(this, allContacts)
+                    }
+                }
+
+                val tArr = root.optJSONArray("textNotes")
+                if (tArr != null) {
+                    textNotes.clear()
+                    for (i in 0 until tArr.length()) {
+                        val o = tArr.getJSONObject(i)
+                        textNotes.add(
+                            TextNoteItem(
+                                id = o.optString("id"),
+                                contactName = o.optString("contactName"),
+                                noteText = o.optString("noteText"),
+                                createdAt = o.optString("createdAt"),
+                                updatedAt = o.optString("updatedAt", "")
+                            )
+                        )
+                    }
+                }
+
+                val iArr = root.optJSONArray("imageNotes")
+                if (iArr != null) {
+                    imageNotes.clear()
+                    for (i in 0 until iArr.length()) {
+                        val o = iArr.getJSONObject(i)
+                        imageNotes.add(
+                            ImageNoteItem(
+                                id = o.optString("id"),
+                                contactName = o.optString("contactName"),
+                                imagePath = o.optString("imagePath"),
+                                caption = o.optString("caption"),
+                                createdAt = o.optString("createdAt"),
+                                updatedAt = o.optString("updatedAt", "")
+                            )
+                        )
+                    }
+                }
+                saveNotesData()
+                refreshCategories()
+                applyFilter()
+                Toast.makeText(this, "تم استيراد النسخة الاحتياطية بنجاح", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val imported = LocalStorageHelper.importFromJsonText(
+                trimmed,
+                etCountryCode.text.toString().ifBlank { "967" }
+            )
+            if (imported.isNotEmpty()) {
+                allContacts.addAll(imported)
+                LocalStorageHelper.saveContacts(this, allContacts)
+                refreshCategories()
+                applyFilter()
+                Toast.makeText(this, "تم استيراد ${imported.size} جهة اتصال", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
+            Toast.makeText(this, "تعذر قراءة ملف النسخة الاحتياطية", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun showBackupMenu() {
         val options = arrayOf(
-            "تصدير نسخة احتياطية JSON",
+            "تصدير نسخة احتياطية JSON إلى التنزيلات (Download)",
             "استيراد ملف JSON",
             "تصفير علامات (تم الإرسال)"
         )
@@ -2824,8 +3264,14 @@ class MainActivity : AppCompatActivity() {
             .setItems(options) { _, which ->
                 when (which) {
                     0 -> {
-                        val file = LocalStorageHelper.exportToJsonFile(this, allContacts)
-                        Toast.makeText(this, "تم الحفظ في: ${file.absolutePath}", Toast.LENGTH_LONG).show()
+                        val jsonStr = buildFullBackupJson()
+                        val dlPath = saveBackupToDownloads(jsonStr)
+                        if (dlPath != null) {
+                            Toast.makeText(this, "تم الحفظ في التنزيلات: $dlPath", Toast.LENGTH_LONG).show()
+                        } else {
+                            val fallback = LocalStorageHelper.exportToJsonFile(this, allContacts)
+                            Toast.makeText(this, "تم الحفظ في: ${fallback.absolutePath}", Toast.LENGTH_LONG).show()
+                        }
                     }
                     1 -> importJsonLauncher.launch(arrayOf("application/json", "*/*"))
                     2 -> {
@@ -2878,15 +3324,17 @@ class MainActivity : AppCompatActivity() {
                 updateStats()
             }
 
-            val imgUri = selectedImageUri
-            if (imgUri != null) {
+            val firstImg = selectedImageUris.firstOrNull()
+            if (firstImg != null) {
                 holder.ivThumb.visibility = View.VISIBLE
-                safeSetImageUri(holder.ivThumb, imgUri)
+                safeSetImageUri(holder.ivThumb, firstImg)
             } else {
                 holder.ivThumb.visibility = View.GONE
             }
 
-            holder.tvName.text = if (item.isSent) "✓ ${item.name}" else item.name
+            val pinPrefix = if (meta.isPinned) "📌 " else ""
+            val sentPrefix = if (item.isSent) "✓ " else ""
+            holder.tvName.text = "$pinPrefix$sentPrefix${item.name}"
             holder.tvSub.visibility = View.GONE
 
             val textColor = if (isDarkMode) Color.parseColor("#EAEAEA") else Color.parseColor("#111111")
