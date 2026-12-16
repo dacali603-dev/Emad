@@ -170,7 +170,7 @@ class MainActivity : AppCompatActivity() {
 
     private var tvBrandTitle: TextView? = null
     private var btnSearchSuggest: Button? = null
-    private var btnCategoryQuick: Button? = null
+    private var spCategoryBesideSend: Spinner? = null
     private var spDayFilter: Spinner? = null
     private var btnDarkMode: Button? = null
     private var btnSchedule: Button? = null
@@ -843,105 +843,6 @@ class MainActivity : AppCompatActivity() {
 
             dialog.show()
         }
-    }
-
-    private fun showCategoryManagementDialog() {
-        val cats = existingCategoriesList()
-        val options = arrayOf(
-            "اختيار تصنيف لعرضه في القائمة",
-            "+ إضافة تصنيف جديد",
-            "تعديل / إعادة تسمية تصنيف موجود"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("إدارة التصنيفات")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> {
-                        val filterChoices = mutableListOf("الكل")
-                        filterChoices.addAll(cats)
-                        AlertDialog.Builder(this)
-                            .setTitle("اختر تصنيفاً")
-                            .setItems(filterChoices.toTypedArray()) { _, idx ->
-                                refreshCategories()
-                                val target = filterChoices[idx]
-                                val spIdx = (0 until spCategory.adapter.count).firstOrNull {
-                                    spCategory.adapter.getItem(it)?.toString() == target
-                                } ?: 0
-                                spCategory.setSelection(spIdx)
-                                applyFilter()
-                            }
-                            .show()
-                    }
-                    1 -> {
-                        val etNewCat = EditText(this).apply {
-                            hint = "اسم التصنيف الجديد"
-                        }
-                        AlertDialog.Builder(this)
-                            .setTitle("إضافة تصنيف جديد")
-                            .setView(etNewCat)
-                            .setPositiveButton("حفظ") { _, _ ->
-                                val newCat = etNewCat.text.toString().trim()
-                                if (newCat.isNotEmpty()) {
-                                    if (allContacts.none { it.category.equals(newCat, ignoreCase = true) }) {
-                                        val placeholderId = "cat_${System.currentTimeMillis()}"
-                                        allContacts.add(
-                                            ContactItem(
-                                                id = placeholderId,
-                                                name = "تصنيف: $newCat",
-                                                phone = "",
-                                                category = newCat,
-                                                isSelected = false
-                                            )
-                                        )
-                                        LocalStorageHelper.saveContacts(this, allContacts)
-                                    }
-                                    refreshCategories()
-                                    applyFilter()
-                                    Toast.makeText(this, "تمت إضافة التصنيف: $newCat", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                            .setNegativeButton("إلغاء", null)
-                            .show()
-                    }
-                    2 -> {
-                        if (cats.isEmpty()) {
-                            Toast.makeText(this, "لا توجد تصنيفات لتعديلها", Toast.LENGTH_SHORT).show()
-                            return@setItems
-                        }
-                        AlertDialog.Builder(this)
-                            .setTitle("اختر تصنيفاً لتعديله")
-                            .setItems(cats.toTypedArray()) { _, idx ->
-                                val oldCat = cats[idx]
-                                val etRename = EditText(this).apply {
-                                    hint = "الاسم الجديد للتصنيف"
-                                    setText(oldCat)
-                                }
-                                AlertDialog.Builder(this)
-                                    .setTitle("تعديل التصنيف: $oldCat")
-                                    .setView(etRename)
-                                    .setPositiveButton("تحديث") { _, _ ->
-                                        val updatedCat = etRename.text.toString().trim()
-                                        if (updatedCat.isNotEmpty() && updatedCat != oldCat) {
-                                            for (idxItem in allContacts.indices) {
-                                                val cItem = allContacts[idxItem]
-                                                if (cItem.category.equals(oldCat, ignoreCase = true)) {
-                                                    allContacts[idxItem] = cItem.copy(category = updatedCat)
-                                                }
-                                            }
-                                            LocalStorageHelper.saveContacts(this, allContacts)
-                                            refreshCategories()
-                                            applyFilter()
-                                            Toast.makeText(this, "تم تحديث التصنيف إلى: $updatedCat", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                    .setNegativeButton("إلغاء", null)
-                                    .show()
-                            }
-                            .show()
-                    }
-                }
-            }
-            .show()
     }
 
     private fun copyUriToNotesStorage(uri: Uri): String {
@@ -1976,6 +1877,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun syncCategorySpinnerSelection(targetCategory: String) {
+        val adapterCount = spCategory.adapter?.count ?: 0
+        for (i in 0 until adapterCount) {
+            if (spCategory.adapter.getItem(i)?.toString() == targetCategory) {
+                if (spCategory.selectedItemPosition != i) {
+                    spCategory.setSelection(i)
+                }
+                break
+            }
+        }
+        val besideCount = spCategoryBesideSend?.adapter?.count ?: 0
+        for (i in 0 until besideCount) {
+            if (spCategoryBesideSend?.adapter?.getItem(i)?.toString() == targetCategory) {
+                if (spCategoryBesideSend?.selectedItemPosition != i) {
+                    spCategoryBesideSend?.setSelection(i)
+                }
+                break
+            }
+        }
+    }
+
     private fun bindViews() {
         rootLayout = findViewById<View>(android.R.id.content) as ViewGroup
         etSearch = findViewById(R.id.etSearch)
@@ -2002,15 +1924,17 @@ class MainActivity : AppCompatActivity() {
         btnSendNext.text = "إرسال واتس"
 
         (btnSendNext.parent as? ViewGroup)?.let { sendParent ->
-            val catBtn = Button(this).apply {
-                text = "التصنيف"
-                textSize = 12f
-                setOnClickListener {
-                    showCategoryManagementDialog()
+            val catSpinnerBeside = Spinner(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f
+                ).apply {
+                    setMargins(4, 0, 4, 0)
                 }
             }
-            sendParent.addView(catBtn)
-            btnCategoryQuick = catBtn
+            sendParent.addView(catSpinnerBeside)
+            spCategoryBesideSend = catSpinnerBeside
         }
 
         (etSearch.parent as? ViewGroup)?.let { searchParent ->
@@ -2223,7 +2147,21 @@ class MainActivity : AppCompatActivity() {
 
         spCategory.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (!isRefreshingCategories) applyFilter()
+                if (isRefreshingCategories) return
+                val chosen = parent?.getItemAtPosition(position)?.toString() ?: "الكل"
+                syncCategorySpinnerSelection(chosen)
+                applyFilter()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        spCategoryBesideSend?.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (isRefreshingCategories) return
+                val chosen = parent?.getItemAtPosition(position)?.toString() ?: "الكل"
+                syncCategorySpinnerSelection(chosen)
+                applyFilter()
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -2908,7 +2846,7 @@ class MainActivity : AppCompatActivity() {
                     etSearch.setText("")
                     spDayFilter?.setSelection(0)
                     refreshCategories()
-                    spCategory.setSelection(0)
+                    syncCategorySpinnerSelection("الكل")
                     applyFilter()
                     Toast.makeText(this, "تم حفظ $name وظهوره في القائمة", Toast.LENGTH_SHORT).show()
                 }
@@ -3016,7 +2954,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshCategories() {
         isRefreshingCategories = true
-        val previousSelection = spCategory.selectedItem?.toString() ?: "الكل"
+        val previousSelection = spCategory.selectedItem?.toString()
+            ?: spCategoryBesideSend?.selectedItem?.toString()
+            ?: "الكل"
         val cats = mutableListOf("الكل")
         cats.addAll(
             allContacts.map { it.category.trim() }
@@ -3024,12 +2964,13 @@ class MainActivity : AppCompatActivity() {
                 .distinct()
                 .sorted()
         )
-        val catAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, cats)
-        spCategory.adapter = catAdapter
+        spCategory.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, cats)
+        spCategoryBesideSend?.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, cats)
 
         val restoredIndex = cats.indexOf(previousSelection)
         if (restoredIndex >= 0) {
             spCategory.setSelection(restoredIndex)
+            spCategoryBesideSend?.setSelection(restoredIndex)
         }
         isRefreshingCategories = false
     }
@@ -3050,7 +2991,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyFilter() {
         val q = etSearch.text.toString().trim().lowercase()
-        val selectedCat = spCategory.selectedItem?.toString() ?: "الكل"
+        val selectedCat = spCategoryBesideSend?.selectedItem?.toString()
+            ?: spCategory.selectedItem?.toString()
+            ?: "الكل"
 
         val matched = allContacts.filter { c ->
             val matchCat = selectedCat == "الكل" || c.category == selectedCat
