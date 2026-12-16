@@ -922,9 +922,10 @@ class MainActivity : AppCompatActivity() {
                                     .setPositiveButton("تحديث") { _, _ ->
                                         val updatedCat = etRename.text.toString().trim()
                                         if (updatedCat.isNotEmpty() && updatedCat != oldCat) {
-                                            allContacts.forEach { c ->
-                                                if (c.category.equals(oldCat, ignoreCase = true)) {
-                                                    c.category = updatedCat
+                                            for (idxItem in allContacts.indices) {
+                                                val cItem = allContacts[idxItem]
+                                                if (cItem.category.equals(oldCat, ignoreCase = true)) {
+                                                    allContacts[idxItem] = cItem.copy(category = updatedCat)
                                                 }
                                             }
                                             LocalStorageHelper.saveContacts(this, allContacts)
